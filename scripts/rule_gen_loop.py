@@ -196,7 +196,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             # Fresh run: r_000 and b_001.. are rebuilt, so forget what an earlier run in this dir pushed.
             (out_dir / hf_push.STATE_FILE).unlink(missing_ok=True)
         publisher = hf_push.HFPublisher(
-            args.hf_repo, out_dir, private=not getattr(args, "hf_public", False),
+            args.hf_repo, out_dir, private=getattr(args, "hf_private", False),
             from_v=args.from_v, to_v=args.to_v, api=hf_api,
         )
         publisher.start()
@@ -927,8 +927,8 @@ def main():
                          "instead of re-initializing r_000")
     ap.add_argument("--hf-repo", help="Hugging Face dataset repo (user/name). After every batch, commit its release "
                                       "tarballs, the ruleset it used, its logs and an updated README (scripts/hf_push.py)")
-    ap.add_argument("--hf-public", action="store_true",
-                    help="Create the --hf-repo dataset as public if it does not exist (default: private)")
+    ap.add_argument("--hf-private", action="store_true",
+                    help="Create the --hf-repo dataset as private if it does not exist (default: public)")
     args = ap.parse_args()
     summary = run_loop(args)
     print(json.dumps(summary, indent=2))

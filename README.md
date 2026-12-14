@@ -80,7 +80,7 @@ DATASET_SQSH=/scratch/.../0df444a.sqsh sbatch scripts/rule_gen_loop.slurm
 tail -f slurm_out/slurm_<jobid>.out
 ```
 
-**Publish every batch to Hugging Face (private dataset repo):**
+**Publish every batch to Hugging Face (public dataset repo):**
 ```sh
 pip install -U huggingface_hub     # in the Python the loop runs with (the container overlay on the HPC)
 hf auth login                      # once; or export HF_TOKEN=... (never put it in secrets.json)
@@ -95,7 +95,7 @@ Key flags for `rule_gen_loop.py`:
 - `--regression-sample-size N`: number of previously passing files from $b_1 \dots b_{i-1}$ added to this batch's broken files to A/B-test a proposed ruleset.
 - **Ruleset gate:** a proposed $r_i$ is accepted only if its *resolution rate* (share of the A/B samples that compile after applying it to their original source) is strictly higher than $r_{i-1}$'s. It may break some previously passing files as long as the net rate rises. Otherwise rule generation is retried with feedback (what it broke/fixed) up to `--max-rulegen-attempts` times (default `3`).
 - **Hit rate** of a batch = files fixed by the ruleset alone / files that compile under v4.33.1 but break unchanged under v4.34.0 (`hit_rate`, `broken_new` in `batch_summary.json`).
-- `--hf-repo ID` / `--hf-public`: publish each batch to a Hugging Face dataset repo (private unless `--hf-public`; see above).
+- `--hf-repo ID` / `--hf-private`: publish each batch to a Hugging Face dataset repo (public unless `--hf-private`; see above).
 - `--resume`: continue an interrupted run from `OUT/loop_state.json` (written after every batch) instead of wiping `r_000`; refuses to resume if batch parameters changed.
 - LLM failures (HTTP errors, dropped connections, malformed JSON) are retried with `Retry-After`-aware backoff and then recorded per file (`llm_error`) rather than aborting the run. LLM-generated `custom_fixers_NNN.py` and regex rules run isolated (subprocess, scrubbed env, timeout).
 - `--skip-new-leaf-oleans`: skip emitting `v4.34.0` `.olean`s for leaf modules (`in_degree == 0`) during rule-discovery runs (old `v4.33.1` leaf `.olean`s are already skipped unless `--emit-all-old-oleans` is set).
@@ -139,7 +139,7 @@ PYTHONPATH=. python3 -m unittest discover -s tests
 | `scripts/fp_step0_graph.py`, `fp_step0_graph.slurm` | Step 0: scan Formalpedia (dir or `.sqsh`), build dependency graph, topo sort, stats, and level-pure doubling batches |
 | `notebooks/step0_analysis.ipynb` | Explore Step 0 output: depth/parallelism profile, hubs and blast radius, Mathlib import sets, missing deps/cycles, batch validation, per-module neighbourhood (`pip install pandas matplotlib networkx`) |
 | `scripts/rule_gen_loop.py`, `rule_gen_loop.slurm` | Steps 1–3: parallel depth-layered `v4.33.1` compile, `v4.34.0` rules + LLM repair, rule synthesis, A/B gating, releases |
-| `scripts/hf_push.py` | Commit each finished batch (tarballs, logs, ruleset, README with last ruleset + hit rate) to a private Hugging Face dataset repo; used by `rule_gen_loop.py --hf-repo`, also runnable by hand |
+| `scripts/hf_push.py` | Commit each finished batch (tarballs, logs, ruleset, README with last ruleset + hit rate) to a public Hugging Face dataset repo; used by `rule_gen_loop.py --hf-repo`, also runnable by hand |
 | `scripts/rule_engine.py` | Manage rulesets $r_i$ (`empty`/`auto`/`full`), apply JSONL + regex/error-regex + `custom_fixers.py`, A/B regression filter |
 | `scripts/llm_api.py`, `secrets.example.json` | OpenAI-compatible API client for `OpenMath` / `nrp.ai` reading gitignored `secrets.json` with token/cost tracking |
 | `scripts/pack_topo_tarballs.py` | Group migrated `.lean` and `.olean` files into `level_<DDD>/` directories and pack strictly `< 50 MB` `.tar.gz` chunks |

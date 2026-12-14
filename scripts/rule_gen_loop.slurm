@@ -7,7 +7,7 @@
 #   mkdir -p slurm_out
 #   sbatch scripts/rule_gen_loop.slurm          # finds <repo parent>/envs_0df444a.sqf automatically
 #   # Elsewhere: DATASET_SQSH=/path/to/envs_0df444a.sqf sbatch scripts/rule_gen_loop.slurm
-#   # Push every finished batch to a private Hugging Face dataset repo (needs huggingface_hub in the
+#   # Push every finished batch to a public Hugging Face dataset repo (needs huggingface_hub in the
 #   # container's Python and a login: `hf auth login` once, or export HF_TOKEN before sbatch):
 #   HF_REPO=<hf-user-or-org>/lean-upgrade-v4.34 sbatch scripts/rule_gen_loop.slurm
 #   # Continue a killed run (also pushes batches whose upload had not finished):
@@ -48,7 +48,7 @@ SECRETS="${SECRETS:-$REPO/secrets.json}"
 ELAN_DIR="${ELAN_DIR:-$SCRATCH/.elan}"                            # TODO: elan installation
 OVERLAY="${OVERLAY:-$SCRATCH/envs/overlay-15GB-500K.ext3}"
 SIF="${SIF:-/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif}"
-HF_REPO="${HF_REPO:-}"                                            # optional: Hugging Face dataset repo id (private)
+HF_REPO="${HF_REPO:-}"                                            # optional: Hugging Face dataset repo id (public)
 
 [ "${1:-}" = "--" ] && shift
 EXTRA_ARGS=("$@")

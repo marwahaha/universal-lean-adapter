@@ -75,7 +75,7 @@ class HFPushTests(unittest.TestCase):
             api = FakeApi()
             summary, out_dir = _run(Path(tmp), api)
 
-            self.assertEqual(api.repos, [("me/lean-upgrade", "dataset", True, True)])  # private by default
+            self.assertEqual(api.repos, [("me/lean-upgrade", "dataset", False, True)])  # public by default
             self.assertEqual(summary["hf_push"]["pushed"], 3)
             self.assertEqual(summary["hf_push"]["pending"], [])
             self.assertEqual(len(api.commits), 3)

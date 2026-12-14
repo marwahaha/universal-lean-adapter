@@ -174,7 +174,7 @@ def batch_files(run_dir: Path, b_tag: str, *, include_ruleset: bool = True) -> l
 class HFPublisher:
     """Commits finished batches to a Hugging Face dataset repo from a background thread."""
 
-    def __init__(self, repo_id: str, run_dir: Path, *, private: bool = True, from_v: str = "v4.33.1",
+    def __init__(self, repo_id: str, run_dir: Path, *, private: bool = False, from_v: str = "v4.33.1",
                  to_v: str = "v4.34.0", api=None, op_factory=None, max_attempts: int = 4,
                  retry_delay_s: float = 30.0, sleep=time.sleep):
         self.repo_id = repo_id
@@ -332,14 +332,14 @@ def main():
     ap.add_argument("--repo", required=True, help="Hugging Face dataset repo id, e.g. user/lean-upgrade-v4.34")
     ap.add_argument("--run-dir", type=Path, required=True, help="rule_gen_loop.py --out directory")
     ap.add_argument("--batches", nargs="*", help="Batch tags to push (default: every batch not yet pushed)")
-    ap.add_argument("--public", action="store_true", help="Create the repo public if it does not exist (default: private)")
+    ap.add_argument("--private", action="store_true", help="Create the repo private if it does not exist (default: public)")
     ap.add_argument("--from", dest="from_v", default="v4.33.1")
     ap.add_argument("--to", dest="to_v", default="v4.34.0")
     ap.add_argument("--dry-run", action="store_true", help="List what each commit would upload; upload nothing")
     args = ap.parse_args()
 
     run_dir = args.run_dir.resolve()
-    pub = HFPublisher(args.repo, run_dir, private=not args.public, from_v=args.from_v, to_v=args.to_v)
+    pub = HFPublisher(args.repo, run_dir, private=args.private, from_v=args.from_v, to_v=args.to_v)
     tags = args.batches or [t for t in _batch_tags(run_dir) if t not in pub.state["pushed"]]
     if args.dry_run:
         known = set(pub.state["rulesets"])
