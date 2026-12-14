@@ -525,6 +525,8 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
     if write_batches:
         bdir = out_dir / "batches"
         bdir.mkdir(parents=True, exist_ok=True)
+        for stale in bdir.glob("b_*.txt"):   # a rerun into the same --out must not keep old batch files
+            stale.unlink()
     for b_idx, mods in enumerate(batches, 1):
         kind_c = Counter(m.split(".", 1)[0] for m in mods)
         batch_summary.append({
