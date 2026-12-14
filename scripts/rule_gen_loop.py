@@ -36,6 +36,7 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
+import corpus_source
 import fp_step0_graph
 import hf_push
 import lean_worker_pool
@@ -189,6 +190,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     t_loop = time.monotonic()
     out_dir: Path = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    formalpedia = _check_formalpedia_commit(args)
     # Connect to the Hub first so a missing login / library fails before any compute.
     publisher = None
     if getattr(args, "hf_repo", None):
@@ -273,6 +275,10 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         st = json.loads(state_path.read_text(encoding="utf-8"))
         if st.get("batch_params") != batch_params:
             raise ValueError(f"--resume: batch parameters changed ({st.get('batch_params')} != {batch_params})")
+        was = st.get("formalpedia_commit")
+        if was and formalpedia and was != formalpedia["commit"]:
+            raise ValueError(f"--resume: the run used Formalpedia {was[:12]}, this snapshot is "
+                             f"{formalpedia['commit'][:12]}; start a new --out instead")
         completed = int(st["completed_batches"])
         plan_idx = int(st.get("plan_idx", completed))
         current_ruleset_idx = int(st["current_ruleset_idx"])
@@ -320,6 +326,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             "defer_counts": defer_counts,
             "deferred_queue": deferred_queue,
             "passing_history": passing_history,
+            "formalpedia_commit": (formalpedia or {}).get("commit"),
         }) + "\n", encoding="utf-8")
         tmp.replace(state_path)
 
@@ -381,6 +388,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             b_stats = {
                 "batch": b_tag,
                 "ruleset_used": f"r_{current_ruleset_idx:03d}",
+                "formalpedia_commit": (formalpedia or {}).get("commit"),
                 "total": len(work_items),
                 "old_ok": 0,
                 "old_failed": 0,
@@ -876,10 +884,28 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         "final_status_counts": dict(sorted(_count_values(new_status).items())),
         "wall_seconds": round(time.monotonic() - t_loop, 3),
         "hf_push": hf_status,
+        "formalpedia": formalpedia,
         "batches": all_batch_summaries,
     }
     (out_dir / "run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n", encoding="utf-8")
     return run_summary
+
+
+def _check_formalpedia_commit(args) -> dict | None:
+    """The Formalpedia commit of this run. Refuses a snapshot that differs from the one Step 0 used
+    (the dependency graph and batches would not match the files)."""
+    stats_path = Path(args.step0_dir) / "stats.json"
+    step0 = (json.loads(stats_path.read_text(encoding="utf-8")).get("formalpedia") or {}) if stats_path.is_file() else {}
+    here = corpus_source.find(Path(args.src), getattr(args, "source_info", None))
+    if here and step0.get("commit") and here["commit"] != step0["commit"]:
+        raise ValueError(f"Step 0 ({args.step0_dir}) was built from Formalpedia {step0['commit'][:12]} but --src is "
+                         f"{here['commit'][:12]}; rerun Step 0 on this snapshot")
+    info = here or (step0 if step0.get("commit") else None)
+    if info is None:
+        log_line("rule_gen_loop", "WARNING: Formalpedia commit unknown (no source info for --src or in Step 0 stats)")
+    else:
+        log_line("rule_gen_loop", f"Formalpedia {info.get('repo', '')} @ {info['commit'][:12]}")
+    return info
 
 
 def _count_values(d: dict) -> dict:
@@ -911,6 +937,8 @@ def main():
     ap.add_argument("--defer-failed", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--max-deferrals", type=int, default=2)
     ap.add_argument("--regression-sample-size", type=int, default=50)
+    ap.add_argument("--source-info", type=Path, default=None,
+                    help="<image>.source.json naming the Formalpedia commit (default: next to an image --src)")
     ap.add_argument("--max-rulegen-attempts", type=int, default=3,
                     help="Ask the rule-gen LLM again (with feedback) when its ruleset does not raise the resolution rate")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="Parallel workers per topological depth level")

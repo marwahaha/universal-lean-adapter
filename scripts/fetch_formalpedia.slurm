@@ -14,6 +14,8 @@
 # which Step 0 and the rule-gen loop find automatically (no SQSH_SUBDIR needed).
 #
 # The image is only installed if its .lean counts match the snapshot's own MANIFEST.json.
+# Next to it goes envs_0df444a.sqf.source.json: the Formalpedia commit the image was built from
+# (Step 0 and the rule-gen loop record it; see scripts/corpus_source.py).
 #
 # Usage (from repository root):
 #   mkdir -p slurm_out
@@ -79,9 +81,10 @@ TARBALL="$WORK_DIR/formalpedia-main.tar.gz"
 NEW_SQF="$OUT_SQF.new"
 MANIFEST="$WORK_DIR/.fp_manifest.$$.json"
 LISTING="$WORK_DIR/.fp_listing.$$"
+COMMIT_FILE="$WORK_DIR/.fp_commit.$$"     # "<sha> <commit date>" of the snapshot being built
 export GIT_TERMINAL_PROMPT=0
 mkdir -p "$WORK_DIR" "$(dirname "$OUT_SQF")"
-trap 'rm -f "$MANIFEST" "$LISTING"' EXIT
+trap 'rm -f "$MANIFEST" "$LISTING" "$COMMIT_FILE"' EXIT
 case "$ROUTE" in auto|git|tarball) ;; *) die "ROUTE must be auto, git or tarball (got '$ROUTE')";; esac
 log "route=$ROUTE repo=$REPO out=$OUT_SQF work=$WORK_DIR env=$ENV_DIR cpus=$NPROC sqfstar_mem=$SQFS_MEM"
 
@@ -128,6 +131,7 @@ route_git() {
         log "cloned $(git -C "$BARE" rev-parse --short HEAD) ($(du -sh "$BARE" | cut -f1))"
     fi
     git -C "$BARE" show "HEAD:MANIFEST.json" > "$MANIFEST" || { log "MANIFEST.json missing"; return 1; }
+    echo "$(git -C "$BARE" rev-parse HEAD) $(git -C "$BARE" log -1 --format=%cI HEAD)" > "$COMMIT_FILE"
     log "building $NEW_SQF from git archive (zstd, $NPROC processors, cache $SQFS_MEM)"
     if ! git -C "$BARE" archive --format=tar --prefix="$ENV_DIR/" "HEAD:envs/$ENV_DIR" \
             | "${SQFSTAR[@]}" "$NEW_SQF"; then
@@ -163,7 +167,7 @@ route_tarball() {
     if ! "${DECOMP[@]}" "$TARBALL" \
             | python3 -c '
 import sys, tarfile
-env, manifest_out = sys.argv[1], sys.argv[2]
+env, manifest_out, commit_out = sys.argv[1], sys.argv[2], sys.argv[3]
 pre = "envs/" + env
 src = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
 dst = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
@@ -176,7 +180,9 @@ for m in src:
         m.name = env + rest[len(pre):]
         dst.addfile(m, src.extractfile(m) if m.isfile() else None)
 dst.close()
-' "$ENV_DIR" "$MANIFEST" \
+with open(commit_out, "w") as fh:   # GitHub puts the commit SHA in the archive pax "comment" header
+    fh.write(src.pax_headers.get("comment", "").strip() + "\n")
+' "$ENV_DIR" "$MANIFEST" "$COMMIT_FILE" \
             | "${SQFSTAR[@]}" "$NEW_SQF"; then
         log "image build from tarball failed (truncated download?); it will be re-downloaded next run"
         rm -f "$NEW_SQF" "$TARBALL.complete"; return 1
@@ -240,9 +246,26 @@ log "verification passed"
 # ---------------------------------------------------------------------------------------------
 if [ -e "$OUT_SQF" ]; then
     mv -f "$OUT_SQF" "$OUT_SQF.prev"
+    if [ -e "$OUT_SQF.source.json" ]; then mv -f "$OUT_SQF.source.json" "$OUT_SQF.prev.source.json"; fi
     log "previous image kept as $OUT_SQF.prev"
 fi
 mv "$NEW_SQF" "$OUT_SQF"
+SRC_COMMIT=""; SRC_DATE=""
+read -r SRC_COMMIT SRC_DATE < "$COMMIT_FILE" || true
+python3 - "$OUT_SQF.source.json" "$GIT_URL" "$SRC_COMMIT" "$SRC_DATE" "$ENV_DIR" "$USED" "$(basename "$OUT_SQF")" <<'EOF'
+import json, re, sys
+from datetime import datetime, timezone
+out, url, commit, date, env, route, image = sys.argv[1:8]
+repo = re.sub(r"^https://github.com/|\.git$", "", url)
+json.dump({"repo": repo, "branch": "main", "commit": commit or None, "commit_date": date or None, "env": env,
+           "image": image, "route": route,
+           "fetched_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}, open(out, "w"), indent=2)
+EOF
+if [ -n "$SRC_COMMIT" ]; then
+    log "snapshot: $GIT_URL @ $SRC_COMMIT (${SRC_DATE:-date unknown}) -> $OUT_SQF.source.json"
+else
+    log "WARNING: snapshot commit unknown; record it with: python3 scripts/corpus_source.py record --image $OUT_SQF --commit <sha>"
+fi
 if [ "${KEEP_DOWNLOAD:-0}" != "1" ]; then
     rm -rf "$BARE" "$TARBALL" "$TARBALL.complete"
     log "removed download (set KEEP_DOWNLOAD=1 to keep it)"
