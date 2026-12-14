@@ -72,6 +72,12 @@ CMD=(
     --write-batches
     --progress-every 15
 )
+# Formalpedia commit of the image (written by fetch_formalpedia.slurm / scripts/corpus_source.py record).
+if [ -n "$DATASET_SQSH" ] && [ -f "$DATASET_SQSH.source.json" ]; then
+    CMD+=(--source-info "$DATASET_SQSH.source.json")
+elif [ -n "$DATASET_SQSH" ]; then
+    echo "WARNING: $DATASET_SQSH.source.json missing: the Formalpedia commit will not be recorded"
+fi
 if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
     CMD+=("${EXTRA_ARGS[@]}")
 fi

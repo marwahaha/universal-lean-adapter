@@ -86,6 +86,12 @@ CMD=(
     -j "${JOBS:-${SLURM_CPUS_PER_TASK:-16}}"
     --persistent-workers "${PERSISTENT_WORKERS:-8}"
 )
+# Formalpedia commit of the image (written by fetch_formalpedia.slurm / scripts/corpus_source.py record).
+if [ -n "$DATASET_SQSH" ] && [ -f "$DATASET_SQSH.source.json" ]; then
+    CMD+=(--source-info "$DATASET_SQSH.source.json")
+elif [ -n "$DATASET_SQSH" ]; then
+    echo "WARNING: $DATASET_SQSH.source.json missing: the Formalpedia commit will not be recorded"
+fi
 if [ -n "$HF_REPO" ]; then
     CMD+=(--hf-repo "$HF_REPO")
 fi

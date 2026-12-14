@@ -24,6 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import corpus_source
 import squashfs_reader
 from progress import ProgressTracker, log_line
 
@@ -351,9 +352,15 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
                 max_batch_size: int | None = None, write_batches: bool = False,
                 exclude_mods: set[str] | None = None, count_lines: bool = False,
                 progress_every: float = 15.0, sqsh_prefix: str = "",
-                archive=None) -> dict:
+                archive=None, source_info: dict | None = None) -> dict:
     t0 = time.monotonic()
     src = src.resolve()
+    # Which Formalpedia commit this snapshot is (sidecar written by fetch_formalpedia.slurm).
+    if source_info is None:
+        source_info = corpus_source.find(src)
+    if source_info is None:
+        log_line("step0", "WARNING: Formalpedia commit unknown (no <image>.source.json; pass --source-info "
+                          "or record it with scripts/corpus_source.py record)")
     out_dir.mkdir(parents=True, exist_ok=True)
     excluded = exclude_mods or set()
 
@@ -563,6 +570,7 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
         log_line("step0", f"WARNING: {w}")
 
     stats = {
+        "formalpedia": source_info or {"commit": None},
         "completeness": completeness,
         "src": str(src),
         "targets": list(targets),
@@ -605,6 +613,9 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
         "# Formalpedia Dependency Graph Statistics (Step 0)",
         "",
         f"- **Source:** `{src}`",
+        (f"- **Formalpedia commit:** [`{corpus_source.short(source_info)}`]({corpus_source.tree_url(source_info)})"
+         f" ({source_info.get('commit_date') or 'date unknown'})" if source_info
+         else "- **Formalpedia commit:** unknown"),
         *[f"- **WARNING:** {w}" for w in completeness["warnings"]],
         f"- **Total files:** {len(nodes):,} ({', '.join(f'{k}: {v:,}' for k, v in sorted(kind_counts.items()))})",
         f"- **Total dependency edges:** {total_edges:,} (missing edges: {len(missing_refs):,}, cycle nodes: {len(cycle_nodes):,})",
@@ -648,6 +659,8 @@ def main():
     ap.add_argument("--exclude", nargs="*", type=Path, default=[], help="Files with module names or paths to exclude")
     ap.add_argument("--count-lines", action="store_true", help="Count full file lines instead of header-only scan")
     ap.add_argument("--progress-every", type=float, default=15.0)
+    ap.add_argument("--source-info", type=Path, default=None,
+                    help="<image>.source.json naming the Formalpedia commit (default: found next to an image --src)")
     args = ap.parse_args()
 
     excluded = set()
@@ -667,6 +680,7 @@ def main():
         count_lines=args.count_lines,
         progress_every=args.progress_every,
         sqsh_prefix=args.sqsh_prefix,
+        source_info=corpus_source.find(args.src, args.source_info),
     )
     print(json.dumps(stats["totals"], indent=2))
 

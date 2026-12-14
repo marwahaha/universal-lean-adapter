@@ -29,6 +29,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+import corpus_source
 from progress import log_line
 
 STATE_FILE = "hf_state.json"
@@ -78,6 +79,10 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         f"_Last updated {now}._",
         "",
     ]
+    commits = list(dict.fromkeys(b["formalpedia_commit"] for b in sums if b.get("formalpedia_commit")))
+    if commits:
+        lines += ["**Formalpedia snapshot:** " + ", ".join(
+            f"[`{c[:12]}`]({corpus_source.tree_url({'commit': c})})" for c in commits), ""]
     if not sums:
         lines += ["No batches published yet.", ""]
         return "\n".join(lines) + "\n"
