@@ -1,9 +1,17 @@
 #!/bin/bash
 #
-# Fetch the current Formalpedia snapshot from GitHub and pack it into a SquashFS image,
-# without ever unpacking its ~3M files onto the filesystem (no inode-quota pressure).
+# Fetch the current Formalpedia snapshot from GitHub and pack one environment into a SquashFS
+# image, without ever writing its ~3M files to the filesystem (no inode-quota pressure).
 #
-#   GitHub tarball  --(curl)-->  formalpedia-main.tar.gz  --(gzip -dc | sqfstar)-->  envs_0df444a.sqf
+#   Route "git" (default):  git clone --depth 1 --bare  -->  formalpedia.git (one pack file)
+#                           git archive HEAD:envs/0df444a | sqfstar  -->  envs_0df444a.sqf
+#   Route "tarball" (fallback if the clone fails):
+#                           curl GitHub tarball  -->  formalpedia-main.tar.gz
+#                           gzip -dc | (keep envs/0df444a) | sqfstar  -->  envs_0df444a.sqf
+#
+# Both routes produce the same image layout, with the environment as a folder at the root:
+#   0df444a/{Definitions,Theorems,Solutions}/hex_XX/hex_YY/*.lean, 0df444a/graph-*.jsonl, 0df444a/index-*.jsonl
+# which Step 0 and the rule-gen loop find automatically (no SQSH_SUBDIR needed).
 #
 # The image is only installed if its .lean counts match the snapshot's own MANIFEST.json.
 #
@@ -11,22 +19,23 @@
 #   mkdir -p slurm_out
 #   sbatch scripts/fetch_formalpedia.slurm
 #   tail -f slurm_out/fp_fetch_<jobid>.out
-#
-# Then run Step 0 on the new image as usual:
+# then:
 #   sbatch scripts/fp_step0_graph.slurm
 #
-# Re-running is safe: a fully downloaded tarball is reused, and a failed build never
-# replaces the existing image.
+# Re-running is safe: a completed download is reused, and a failed build never replaces the
+# existing image.
 #
 # Knobs (environment variables):
-#   OUT_SQF          image to produce      (default: <repo parent>/envs_0df444a.sqf, where the other scripts look)
-#   WORK_DIR         where the tarball goes (default: <repo parent>)
-#   ENV_DIR          environment to verify  (default: 0df444a)
+#   ROUTE            auto (git, then tarball) | git | tarball      (default: auto)
+#   OUT_SQF          image to produce        (default: <repo parent>/envs_0df444a.sqf, where the other scripts look)
+#   WORK_DIR         where the download goes (default: <repo parent>)
+#   ENV_DIR          environment to pack     (default: 0df444a)
 #   SQFS_TOOLS       prefix with bin/sqfstar; installed there via micromamba if missing
 #                    (default: $SCRATCH/sqfs-tools)
 #   MIN_FRACTION     required share of the manifest counts (default: 0.99)
-#   KEEP_TARBALL=1   keep the tarball after a verified build (default: delete it)
+#   KEEP_DOWNLOAD=1  keep the bare clone / tarball after a verified build (default: delete it)
 #   FORCE_DOWNLOAD=1 ignore a previously completed download
+#   GIT_URL, TARBALL_URL  sources (default: github.com/prove2me/formalpedia, branch main)
 #
 #SBATCH --nodes=1
 #SBATCH --ntasks-per-node=1
@@ -47,94 +56,154 @@ die() { log "ERROR: $*"; exit 1; }
 if [ -z "${REPO:-}" ] && [ -f "${SLURM_SUBMIT_DIR:-}/scripts/fp_step0_graph.py" ]; then REPO="$SLURM_SUBMIT_DIR"; fi
 REPO="${REPO:-$SCRATCH/universal-lean-adapter}"
 PARENT="$(dirname "$REPO")"
+ROUTE="${ROUTE:-auto}"
 OUT_SQF="${OUT_SQF:-$PARENT/envs_0df444a.sqf}"
 WORK_DIR="${WORK_DIR:-$PARENT}"
 ENV_DIR="${ENV_DIR:-0df444a}"
 SQFS_TOOLS="${SQFS_TOOLS:-$SCRATCH/sqfs-tools}"
 MIN_FRACTION="${MIN_FRACTION:-0.99}"
-URL="${URL:-https://codeload.github.com/prove2me/formalpedia/tar.gz/refs/heads/main}"
+GIT_URL="${GIT_URL:-https://github.com/prove2me/formalpedia.git}"
+TARBALL_URL="${TARBALL_URL:-https://codeload.github.com/prove2me/formalpedia/tar.gz/refs/heads/main}"
 NPROC="${SLURM_CPUS_PER_TASK:-$(nproc)}"
 
+BARE="$WORK_DIR/formalpedia.git"
 TARBALL="$WORK_DIR/formalpedia-main.tar.gz"
-DONE_MARK="$TARBALL.complete"
 NEW_SQF="$OUT_SQF.new"
+MANIFEST="$WORK_DIR/.fp_manifest.$$.json"
+LISTING="$WORK_DIR/.fp_listing.$$"
+export GIT_TERMINAL_PROMPT=0
 mkdir -p "$WORK_DIR" "$(dirname "$OUT_SQF")"
-log "repo=$REPO out=$OUT_SQF work=$WORK_DIR env=$ENV_DIR cpus=$NPROC"
+trap 'rm -f "$MANIFEST" "$LISTING"' EXIT
+case "$ROUTE" in auto|git|tarball) ;; *) die "ROUTE must be auto, git or tarball (got '$ROUTE')";; esac
+log "route=$ROUTE repo=$REPO out=$OUT_SQF work=$WORK_DIR env=$ENV_DIR cpus=$NPROC"
 
 # ---------------------------------------------------------------------------------------------
-# 0. squashfs-tools >= 4.6 (sqfstar) without root or container: micromamba into $SQFS_TOOLS
+# 0. Tools: squashfs-tools >= 4.6 (sqfstar), plus git/pigz if missing. No root or container:
+#    installed once with micromamba into $SQFS_TOOLS.
 # ---------------------------------------------------------------------------------------------
 export PATH="$SQFS_TOOLS/bin:$PATH"
-if ! command -v sqfstar >/dev/null 2>&1; then
-    log "sqfstar not found; installing squashfs-tools into $SQFS_TOOLS via micromamba"
+if ! command -v sqfstar >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then
+    log "installing squashfs-tools/git/pigz into $SQFS_TOOLS via micromamba"
     MM_DIR="$SCRATCH/.micromamba-bin"
     mkdir -p "$MM_DIR"
     if [ ! -x "$MM_DIR/bin/micromamba" ]; then
         curl -Ls --fail https://micro.mamba.pm/api/micromamba/linux-64/latest | tar -xj -C "$MM_DIR" bin/micromamba
     fi
     MAMBA_ROOT_PREFIX="$SCRATCH/.micromamba" "$MM_DIR/bin/micromamba" create -y -q \
-        -p "$SQFS_TOOLS" -c conda-forge "squashfs-tools>=4.6" pigz
+        -p "$SQFS_TOOLS" -c conda-forge "squashfs-tools>=4.6" git pigz
 fi
-command -v sqfstar >/dev/null 2>&1 || die "sqfstar still unavailable"
-command -v unsquashfs >/dev/null 2>&1 || die "unsquashfs unavailable"
-log "using $(sqfstar -version 2>&1 | head -1)"
+for tool in sqfstar unsquashfs git python3; do
+    command -v "$tool" >/dev/null 2>&1 || die "$tool unavailable"
+done
+log "using $(sqfstar -version 2>&1 | head -1); $(git --version)"
 DECOMP=(gzip -dc)
 command -v pigz >/dev/null 2>&1 && DECOMP=(pigz -dc -p "$NPROC")
 
-# ---------------------------------------------------------------------------------------------
-# 1. Download. codeload generates the archive on the fly (no byte ranges, and the repo changes
-#    daily), so a broken transfer restarts from scratch instead of resuming.
-# ---------------------------------------------------------------------------------------------
-if [ "${FORCE_DOWNLOAD:-0}" = "1" ]; then rm -f "$DONE_MARK"; fi
-if [ -f "$DONE_MARK" ] && [ -s "$TARBALL" ]; then
-    log "reusing completed download $TARBALL ($(du -h "$TARBALL" | cut -f1))"
-else
-    rm -f "$DONE_MARK"
-    ok=0
-    for attempt in 1 2 3; do
-        log "downloading $URL (attempt $attempt)"
-        if curl -L --fail --retry 5 --retry-delay 30 --connect-timeout 60 \
-                --speed-limit 10240 --speed-time 300 -sS -o "$TARBALL.part" "$URL"; then
-            mv "$TARBALL.part" "$TARBALL"; ok=1; break
-        fi
-        log "download attempt $attempt failed"; rm -f "$TARBALL.part"; sleep 60
-    done
-    [ "$ok" = "1" ] || die "download failed 3 times (GitHub may refuse archives this large; use a sparse git clone instead)"
-    touch "$DONE_MARK"
-    log "downloaded $(du -h "$TARBALL" | cut -f1)"
-fi
+if [ "${FORCE_DOWNLOAD:-0}" = "1" ]; then rm -rf "$BARE" "$TARBALL" "$TARBALL.complete"; fi
+rm -f "$NEW_SQF"
 
 # ---------------------------------------------------------------------------------------------
-# 2. Build the image straight from the tar stream (single decompression pass, no extraction).
-#    A truncated/corrupt gzip makes the pipeline fail here (pipefail), before anything is replaced.
+# Route "git": shallow bare clone (a single pack file, no checkout), then stream the one
+# environment out of it as a tar. Returns non-zero on any failure so "auto" can fall back.
 # ---------------------------------------------------------------------------------------------
-rm -f "$NEW_SQF"
-log "building $NEW_SQF with sqfstar (zstd, $NPROC processors)"
-"${DECOMP[@]}" "$TARBALL" | sqfstar -comp zstd -processors "$NPROC" "$NEW_SQF" \
-    || { rm -f "$NEW_SQF"; rm -f "$DONE_MARK"; die "image build failed (tarball probably truncated; it will be re-downloaded on the next run)"; }
-log "built $NEW_SQF ($(du -h "$NEW_SQF" | cut -f1))"
+route_git() {
+    if git -C "$BARE" rev-parse --verify -q "HEAD:envs/$ENV_DIR" >/dev/null 2>&1; then
+        log "reusing bare clone $BARE ($(git -C "$BARE" rev-parse --short HEAD), $(du -sh "$BARE" | cut -f1))"
+    else
+        rm -rf "$BARE"
+        log "cloning $GIT_URL (shallow, bare)"
+        if ! git clone --bare --depth 1 --single-branch --branch main "$GIT_URL" "$BARE"; then
+            log "git clone failed"; rm -rf "$BARE"; return 1
+        fi
+        git -C "$BARE" rev-parse --verify -q "HEAD:envs/$ENV_DIR" >/dev/null \
+            || { log "envs/$ENV_DIR not found in the cloned snapshot"; return 1; }
+        log "cloned $(git -C "$BARE" rev-parse --short HEAD) ($(du -sh "$BARE" | cut -f1))"
+    fi
+    git -C "$BARE" show "HEAD:MANIFEST.json" > "$MANIFEST" || { log "MANIFEST.json missing"; return 1; }
+    log "building $NEW_SQF from git archive (zstd, $NPROC processors)"
+    if ! git -C "$BARE" archive --format=tar --prefix="$ENV_DIR/" "HEAD:envs/$ENV_DIR" \
+            | sqfstar -comp zstd -processors "$NPROC" "$NEW_SQF"; then
+        log "image build from git archive failed"; rm -f "$NEW_SQF"; return 1
+    fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# Route "tarball": download GitHub's archive (generated on the fly: no resume, restart on
+# failure), keep only envs/$ENV_DIR renamed to $ENV_DIR/, and capture MANIFEST.json on the way.
+# ---------------------------------------------------------------------------------------------
+route_tarball() {
+    if [ -f "$TARBALL.complete" ] && [ -s "$TARBALL" ]; then
+        log "reusing completed download $TARBALL ($(du -h "$TARBALL" | cut -f1))"
+    else
+        rm -f "$TARBALL.complete"
+        local ok=0 attempt
+        for attempt in 1 2 3; do
+            log "downloading $TARBALL_URL (attempt $attempt)"
+            if curl -L --fail --retry 5 --retry-delay 30 --connect-timeout 60 \
+                    --speed-limit 10240 --speed-time 300 -sS -o "$TARBALL.part" "$TARBALL_URL"; then
+                mv "$TARBALL.part" "$TARBALL"; ok=1; break
+            fi
+            log "download attempt $attempt failed"; rm -f "$TARBALL.part"; sleep 60
+        done
+        [ "$ok" = "1" ] || { log "tarball download failed 3 times"; return 1; }
+        touch "$TARBALL.complete"
+        log "downloaded $(du -h "$TARBALL" | cut -f1)"
+    fi
+    log "building $NEW_SQF from tarball (zstd, $NPROC processors)"
+    if ! "${DECOMP[@]}" "$TARBALL" \
+            | python3 -c '
+import sys, tarfile
+env, manifest_out = sys.argv[1], sys.argv[2]
+pre = "envs/" + env
+src = tarfile.open(fileobj=sys.stdin.buffer, mode="r|")
+dst = tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT)
+for m in src:
+    rest = m.name.split("/", 1)[1] if "/" in m.name else ""   # drop the top folder (formalpedia-main/)
+    if rest == "MANIFEST.json" and m.isfile():
+        with open(manifest_out, "wb") as fh:
+            fh.write(src.extractfile(m).read())
+    elif rest == pre or rest.startswith(pre + "/"):
+        m.name = env + rest[len(pre):]
+        dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+dst.close()
+' "$ENV_DIR" "$MANIFEST" \
+            | sqfstar -comp zstd -processors "$NPROC" "$NEW_SQF"; then
+        log "image build from tarball failed (truncated download?); it will be re-downloaded next run"
+        rm -f "$NEW_SQF" "$TARBALL.complete"; return 1
+    fi
+    [ -s "$MANIFEST" ] || { log "MANIFEST.json not found in tarball"; return 1; }
+}
+
+# ---------------------------------------------------------------------------------------------
+# 1+2. Download and build
+# ---------------------------------------------------------------------------------------------
+USED=""
+if [ "$ROUTE" != "tarball" ]; then
+    if route_git; then USED=git
+    elif [ "$ROUTE" = "auto" ]; then log "falling back to the tarball route"
+    else die "git route failed"
+    fi
+fi
+if [ -z "$USED" ]; then
+    route_tarball || die "tarball route failed (GitHub may refuse archives this large)"
+    USED=tarball
+fi
+log "built $NEW_SQF via $USED ($(du -h "$NEW_SQF" | cut -f1))"
 
 # ---------------------------------------------------------------------------------------------
 # 3. Verify against the snapshot's own MANIFEST.json before installing.
 # ---------------------------------------------------------------------------------------------
-LISTING="$WORK_DIR/.fp_fetch_listing.$$"
 unsquashfs -lc "$NEW_SQF" > "$LISTING"
-MANIFEST_PATH="$(grep -m1 -E '/MANIFEST\.json$' "$LISTING" | sed 's#^squashfs-root/##')"
-[ -n "$MANIFEST_PATH" ] || { rm -f "$LISTING"; die "MANIFEST.json not found in image"; }
-TOP="${MANIFEST_PATH%/MANIFEST.json}"
-SUBDIR="${TOP:+$TOP/}envs/$ENV_DIR"
-unsquashfs -cat "$NEW_SQF" "$MANIFEST_PATH" > "$WORK_DIR/.fp_manifest.$$"
-
-python3 - "$LISTING" "$WORK_DIR/.fp_manifest.$$" "$SUBDIR" "$ENV_DIR" "$MIN_FRACTION" <<'EOF' || { rm -f "$LISTING" "$WORK_DIR/.fp_manifest.$$"; die "verification failed; existing image left untouched, new image kept as $NEW_SQF"; }
+python3 - "$LISTING" "$MANIFEST" "$ENV_DIR" "$MIN_FRACTION" <<'EOF' || die "verification failed; existing image left untouched, new image kept as $NEW_SQF"
 import json, sys
-listing, manifest, subdir, env, min_frac = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], float(sys.argv[5])
+listing, manifest, env, min_frac = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4])
 envs = {e["dir"]: e for e in json.load(open(manifest))["environments"]}
 if env not in envs:
     sys.exit(f"environment {env} not in MANIFEST.json (has: {sorted(envs)})")
 want = {"Theorems": envs[env]["theorems"], "Definitions": envs[env]["definitions"], "Solutions": envs[env]["solutions"]}
 have = dict.fromkeys(want, 0)
 shards = 0
-prefix = f"squashfs-root/{subdir}/"
+prefix = f"squashfs-root/{env}/"
 for line in open(listing):
     line = line.rstrip("\n")
     if not line.startswith(prefix):
@@ -148,13 +217,11 @@ for line in open(listing):
 bad = False
 for k in want:
     frac = have[k] / want[k] if want[k] else 1.0
-    flag = "OK" if frac >= min_frac else "TOO FEW"
     bad |= frac < min_frac
-    print(f"  {k:<12} {have[k]:>10,} / {want[k]:>10,} in manifest ({100 * frac:6.2f}%)  {flag}")
+    print(f"  {k:<12} {have[k]:>10,} / {want[k]:>10,} in manifest ({100 * frac:6.2f}%)  {'OK' if frac >= min_frac else 'TOO FEW'}")
 print(f"  graph shards {shards:>10,}   (manifest edges: {envs[env]['edges']:,})")
 sys.exit(1 if bad else 0)
 EOF
-rm -f "$LISTING" "$WORK_DIR/.fp_manifest.$$"
 log "verification passed"
 
 # ---------------------------------------------------------------------------------------------
@@ -165,11 +232,10 @@ if [ -e "$OUT_SQF" ]; then
     log "previous image kept as $OUT_SQF.prev"
 fi
 mv "$NEW_SQF" "$OUT_SQF"
-if [ "${KEEP_TARBALL:-0}" != "1" ]; then
-    rm -f "$TARBALL" "$DONE_MARK"
-    log "removed tarball (set KEEP_TARBALL=1 to keep it)"
+if [ "${KEEP_DOWNLOAD:-0}" != "1" ]; then
+    rm -rf "$BARE" "$TARBALL" "$TARBALL.complete"
+    log "removed download (set KEEP_DOWNLOAD=1 to keep it)"
 fi
 
-log "DONE -> $OUT_SQF"
-log "corpus inside the image: $SUBDIR"
-log "next: SQSH_SUBDIR=$SUBDIR sbatch scripts/fp_step0_graph.slurm"
+log "DONE -> $OUT_SQF (corpus at $ENV_DIR/ inside the image)"
+log "next: sbatch scripts/fp_step0_graph.slurm"

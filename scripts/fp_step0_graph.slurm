@@ -5,10 +5,10 @@
 #
 # Usage (from repository root):
 #   mkdir -p slurm_out
-#   # Option A: mount the 0df444a SquashFS dataset inside Singularity (zero unpacking):
-#   DATASET_SQSH=/path/to/envs_0df444a.sqf sbatch scripts/fp_step0_graph.slurm
-#   # Option B: pass a .sqsh path or directory directly:
-#   sbatch scripts/fp_step0_graph.slurm /path/to/0df444a.sqsh
+#   sbatch scripts/fetch_formalpedia.slurm      # once: builds <repo parent>/envs_0df444a.sqf from GitHub
+#   sbatch scripts/fp_step0_graph.slurm         # finds that image automatically and mounts it read-only
+#   # Elsewhere: DATASET_SQSH=/path/to/envs_0df444a.sqf sbatch scripts/fp_step0_graph.slurm
+#   # or pass a .sqsh/.sqf path or an unpacked directory: sbatch scripts/fp_step0_graph.slurm /path/to/corpus
 #
 # Progress: timestamped lines in slurm_out/slurm_<jobid>.out. Follow with:
 #   tail -f slurm_out/slurm_<jobid>.out
@@ -34,7 +34,7 @@ DATASET_SQSH="${DATASET_SQSH:-}"
 if [ -z "$DATASET_SQSH" ] && [ -f "$(dirname "$REPO")/envs_0df444a.sqf" ]; then
     DATASET_SQSH="$(dirname "$REPO")/envs_0df444a.sqf"
 fi
-SQSH_SUBDIR="${SQSH_SUBDIR:-}"                                    # optional subdir inside .sqsh (auto-detected if empty)
+SQSH_SUBDIR="${SQSH_SUBDIR:-}"                                    # optional subdir inside the image (auto-detected if empty; not needed for fetch_formalpedia.slurm images)
 DEFAULT_SRC="${DEFAULT_SRC:-$SCRATCH/formalpedia/envs/0df444a}"   # fallback unpacked path if DATASET_SQSH is unset
 OUT_DIR="${OUT_DIR:-$REPO/out/step0_fp}"
 BATCH_BASE_SIZE="${BATCH_BASE_SIZE:-100}"
@@ -58,7 +58,7 @@ if [ -n "$DATASET_SQSH" ]; then
     BIND_ARGS=(--bind "$DATASET_SQSH:/dataset:image-src=/")
     SRC="/dataset${SQSH_SUBDIR:+/${SQSH_SUBDIR#/}}"
 elif [ ! -e "$SRC" ]; then
-    echo "ERROR: Formalpedia source path not found: $SRC"
+    echo "ERROR: no Formalpedia image at $(dirname "$REPO")/envs_0df444a.sqf and source path not found: $SRC (build the image with: sbatch scripts/fetch_formalpedia.slurm)"
     exit 1
 fi
 

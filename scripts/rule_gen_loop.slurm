@@ -3,10 +3,10 @@
 # Steps 1-3: Topological batch compilation (v4.33.1 -> v4.34.0), LLM repair,
 # iterative ruleset induction, A/B regression gating, and <50MB releases.
 #
-# Usage (from repository root):
+# Usage (from repository root), after scripts/fetch_formalpedia.slurm and scripts/fp_step0_graph.slurm:
 #   mkdir -p slurm_out
-#   # With 0df444a SquashFS dataset mounted read-only (zero unpacking):
-#   DATASET_SQSH=/path/to/envs_0df444a.sqf sbatch scripts/rule_gen_loop.slurm
+#   sbatch scripts/rule_gen_loop.slurm          # finds <repo parent>/envs_0df444a.sqf automatically
+#   # Elsewhere: DATASET_SQSH=/path/to/envs_0df444a.sqf sbatch scripts/rule_gen_loop.slurm
 #
 # Progress: timestamped lines in slurm_out/slurm_<jobid>.out. Follow with:
 #   tail -f slurm_out/slurm_<jobid>.out
@@ -33,7 +33,7 @@ DATASET_SQSH="${DATASET_SQSH:-}"
 if [ -z "$DATASET_SQSH" ] && [ -f "$(dirname "$REPO")/envs_0df444a.sqf" ]; then
     DATASET_SQSH="$(dirname "$REPO")/envs_0df444a.sqf"
 fi
-SQSH_SUBDIR="${SQSH_SUBDIR:-}"                                    # optional subdir inside .sqsh (auto-detected if empty)
+SQSH_SUBDIR="${SQSH_SUBDIR:-}"                                    # optional subdir inside the image (auto-detected if empty; not needed for fetch_formalpedia.slurm images)
 SRC_CORPUS="${SRC_CORPUS:-$SCRATCH/formalpedia/envs/0df444a}"     # fallback if DATASET_SQSH is unset
 ENVS_ROOT="${ENVS_ROOT:-$SCRATCH/lean-envs}"                      # TODO: Lake workspaces root
 OLD_WS="${OLD_WS:-$ENVS_ROOT/v4.33.1}"
@@ -56,7 +56,7 @@ if [ -n "$DATASET_SQSH" ]; then
     BIND_ARGS=(--bind "$DATASET_SQSH:/dataset:image-src=/")
     SRC_CORPUS="/dataset${SQSH_SUBDIR:+/${SQSH_SUBDIR#/}}"
 elif [ ! -e "$SRC_CORPUS" ]; then
-    echo "ERROR: required corpus path not found: $SRC_CORPUS"
+    echo "ERROR: no Formalpedia image at $(dirname "$REPO")/envs_0df444a.sqf and corpus path not found: $SRC_CORPUS (build the image with: sbatch scripts/fetch_formalpedia.slurm)"
     exit 1
 fi
 
