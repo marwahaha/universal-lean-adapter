@@ -110,6 +110,13 @@ class LLMClient:
         self.max_retries = max(1, max_retries)
         self._sleep = sleep_fn
 
+    def _check_redirect(self, final_url: str) -> None:
+        """A redirected POST arrives as a GET elsewhere (often a docs page or a firewall 403): fail clearly."""
+        if isinstance(final_url, str) and final_url.startswith("http") and final_url != self.url:
+            raise LLMError(f"profile {self.config.profile!r}: {self.url} redirects to {final_url}; "
+                           f"base_url in secrets.json is outdated, set it to the provider's current API address",
+                           retryable=False)
+
     def chat(self, messages: list[dict], *, temperature: float | None = None,
              max_tokens: int | None = None) -> dict:
         """POST a chat completion. Raises LLMError after retries or on a non-retryable HTTP 4xx."""
@@ -130,12 +137,14 @@ class LLMClient:
             req = urllib.request.Request(self.url, data=payload, headers=headers, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=self.config.timeout_s) as resp:
+                    self._check_redirect(getattr(resp, "geturl", lambda: self.url)())
                     raw = resp.read()
                 body = json.loads(raw.decode("utf-8"))
                 if not isinstance(body, dict):
                     raise ValueError("LLM response is not a JSON object")
                 break
             except urllib.error.HTTPError as exc:
+                self._check_redirect(getattr(exc, "url", None) or self.url)
                 try:
                     detail = exc.read().decode("utf-8", errors="replace")[:500]
                 except Exception:

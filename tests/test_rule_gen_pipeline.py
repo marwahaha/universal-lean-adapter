@@ -374,6 +374,21 @@ def _statuses(out_dir: Path) -> dict:
 
 
 class RobustnessTests(unittest.TestCase):
+    def test_llm_api_redirected_base_url_fails_clearly(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+        cfg = llm_api.EndpointConfig(profile="rule_gen", base_url="https://old.example/v1", api_key="k", model="m")
+        client = llm_api.LLMClient(cfg, max_retries=3, sleep_fn=lambda s: None)
+        # urllib followed a 301 to a docs page whose firewall answered 403 (seen with the old NRP URL).
+        err = urllib.error.HTTPError("https://docs.example/llm", 403, "Forbidden", {}, io.BytesIO(b"error code: 1010"))
+        with patch("urllib.request.urlopen", side_effect=[err]) as m:
+            with self.assertRaises(llm_api.LLMError) as cm:
+                client.chat([{"role": "user", "content": "x"}])
+        self.assertIn("redirects to https://docs.example/llm", str(cm.exception))
+        self.assertFalse(cm.exception.retryable)
+        self.assertEqual(m.call_count, 1)
+
     def test_llm_api_retries_network_errors_and_honors_retry_after(self):
         import io
         import urllib.error
