@@ -7,6 +7,8 @@ from math import comb
 from pathlib import Path
 
 from data import load_pairs, sft_only_files
+from _external import require  # reward / prepare_round7 come from $LEAN_MIGRATE_ROOT/train
+require("reward")
 from reward import QueueVerifier, migration_verifier, score, verify_windows
 from windows import diagnostic_windows, window_prompt
 

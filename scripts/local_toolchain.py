@@ -10,16 +10,22 @@ import os
 import shutil
 import sys
 
-from olean_pack import EXTS
+from olean_pack import EXTS, NO_STAT, locked, read_idx, stat_fields, write_idx
 
 SKIP = EXTS + (".a", ".ilean", ".hash")
 
 
 def main():
     src, dst, pack = sys.argv[1:4]
-    src, dst = os.path.realpath(src), os.path.abspath(dst)
+    # realpath: the shim looks files up by the resolved path of the fd being mapped
+    src, dst = os.path.realpath(src), os.path.realpath(dst)
     idx = pack + ".idx"
-    entries = [l.rstrip("\n").split("\t") for l in open(idx)]
+    with locked(dst):   # two jobs on one node may stage the same toolchain at once
+        stage(src, dst, pack, idx)
+
+
+def stage(src, dst, pack, idx):
+    entries = read_idx(idx)
     if not os.path.exists(os.path.join(dst, ".ready")):
         tmp = dst + ".tmp"
         shutil.rmtree(tmp, ignore_errors=True)
@@ -38,7 +44,7 @@ def main():
                     os.chmod(d, os.stat(s).st_mode & 0o777)
         n = 0
         with open(pack, "rb") as p:
-            for off, size, path in entries:
+            for off, size, *_, path in entries:
                 for pre in (src, dst):
                     if path.startswith(pre + "/"):
                         d = os.path.join(tmp, path[len(pre) + 1:])
@@ -53,14 +59,18 @@ def main():
         os.rename(tmp, dst)
         open(os.path.join(dst, ".ready"), "w").close()
         print(f"{dst}: {n} files from pack", file=sys.stderr)
-    if any(path.startswith(src + "/") for _, _, path in entries):
-        with open(idx + ".tmp", "w") as o:
-            for off, size, path in entries:
-                if path.startswith(src + "/"):
-                    path = dst + path[len(src):]
-                o.write(f"{off}\t{size}\t{path}\n")
-        os.replace(idx + ".tmp", idx)
-
+    rows = []
+    for off, size, *st, path in entries:
+        if path.startswith(src + "/"):
+            path = dst + path[len(src):]
+        if path.startswith(dst + "/"):
+            try:   # the local copy is a different file: record its own mtime/dev/inode
+                st = list(stat_fields(os.stat(path)))
+            except OSError:
+                st = list(NO_STAT)
+        rows.append((off, size, *st, path))
+    if rows != [tuple(e) for e in entries]:
+        write_idx(idx, rows)
 
 if __name__ == "__main__":
     main()

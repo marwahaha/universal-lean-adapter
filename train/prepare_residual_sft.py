@@ -6,6 +6,8 @@ from pathlib import Path
 
 from data import is_sft_only, load_pairs, read_jsonl, rules_rewriter, todo_candidate
 from prepare_window_sft import module_key
+from _external import require  # reward / prepare_round7 come from $LEAN_MIGRATE_ROOT/train
+require("reward")
 from reward import QueueVerifier, X86VerifierUnavailable, migration_verifier
 
 

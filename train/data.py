@@ -261,11 +261,23 @@ def sft_only_files(paths):
     return files
 
 
+CORPUS_ROOTS = ("Definitions", "Theorems", "Solutions", "Mathlib")
+
+
 def file_key(file):
-    if not file.endswith(".lean"):
-        return file
-    parts = Path(file).with_suffix("").parts
-    if "envs" in parts:
+    """Module key (e.g. `Theorems.hex_aa.hex_bb.Thm_X`, `Mathlib.Data.Nat.Basic`) of a module name or of any
+    path to its .lean file, whatever the prefix (`/tmp/x/corpus/envs/ENV/`, `.lake/packages/mathlib/`, ...)."""
+    file = str(file)
+    if file.endswith(".lean"):
+        parts = Path(file[:-len(".lean")]).parts
+    elif "/" in file:
+        parts = Path(file).parts
+    else:
+        parts = tuple(file.split("."))
+    roots = [i for i, part in enumerate(parts[:-1]) if part in CORPUS_ROOTS]
+    if roots:
+        parts = parts[roots[-1]:]
+    elif "envs" in parts:
         parts = parts[parts.index("envs") + 2:]
     return ".".join(parts)
 

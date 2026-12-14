@@ -7,6 +7,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from _external import require  # reward / prepare_round7 come from $LEAN_MIGRATE_ROOT/train
+require("reward")
 from reward import LocalVerifier, publish
 
 

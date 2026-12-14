@@ -1,0 +1,649 @@
+import json
+import sys
+import tarfile
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import fp_step0_graph
+import llm_api
+import pack_topo_tarballs
+import rule_engine
+import rule_gen_loop
+
+
+class FakePool:
+    """In-memory Lean verifier tracking heartbeats and simulated v4.33.1 / v4.34.0 rules."""
+
+    def __init__(self, version: str):
+        self.version = version
+
+    def check_detailed(self, module: str, text: str, *, timeout: float = 900, reset_cache: bool = False) -> dict:
+        if self.version == "v4.33.1":
+            ok = "BROKEN_OLD" not in text
+            return {
+                "ok": ok,
+                "errors": [] if ok else ["1:0: broken in 4.33"],
+                "kernel_wall_s": 0.01,
+                "lean_calls": 1,
+                "cache_hit": True,
+                "heartbeats": 1500,
+            }
+        # v4.34.0 breaks on `OldApi` or `OldTactic` unless rewritten.
+        errs = []
+        if "OldApi" in text:
+            errs.append("1:0: unknown identifier `OldApi`")
+        if "OldTactic" in text:
+            errs.append("2:2: unknown tactic `OldTactic`")
+        if "Regressed" in text:
+            errs.append("1:0: regressed symbol")
+        return {
+            "ok": not errs,
+            "errors": errs,
+            "kernel_wall_s": 0.02,
+            "lean_calls": 1,
+            "cache_hit": True,
+            "heartbeats": 2200,
+        }
+
+
+class RuleGenPipelineTests(unittest.TestCase):
+    def test_llm_api_load_and_extractors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sec = Path(tmp) / "secrets.json"
+            sec.write_text(json.dumps({
+                "fixer": {
+                    "base_url": "https://api.openmath.example/v1",
+                    "api_key": "sk-test-123",
+                    "model": "openmath-fixer",
+                    "price_per_1m_prompt": 1.0,
+                    "price_per_1m_completion": 2.0,
+                },
+            }))
+            cfg = llm_api.load_endpoint(sec, "fixer")
+            self.assertEqual(cfg.model, "openmath-fixer")
+            self.assertEqual(llm_api._normalize_url(cfg.base_url), "https://api.openmath.example/v1/chat/completions")
+            self.assertEqual(llm_api.extract_lean_code("Here:\n```lean\ntheorem a : True := trivial\n```"),
+                             "theorem a : True := trivial\n")
+            self.assertEqual(llm_api.extract_json_payload('```json\n{"renames": [{"old": "A", "new": "B"}]}\n```'),
+                             {"renames": [{"old": "A", "new": "B"}]})
+
+    def test_pack_topo_tarballs_splits_levels_and_oleans_under_limit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            build = root / "build"
+            for d in ("Definitions", "Solutions"):
+                (src / d).mkdir(parents=True)
+                (build / d).mkdir(parents=True)
+
+            # Level 0: 2 files; Level 1: 1 file
+            (src / "Definitions" / "D1.lean").write_text("-- " + ("A" * 4000) + "\ndef d1 := 1\n")
+            (src / "Definitions" / "D2.lean").write_text("-- " + ("B" * 4000) + "\ndef d2 := 2\n")
+            (src / "Solutions" / "S1.lean").write_text("import Definitions.D1\ntheorem s1 : True := trivial\n")
+            (build / "Definitions" / "D1.olean").write_bytes(b"O1" * 2000)
+            (build / "Definitions" / "D2.olean").write_bytes(b"O2" * 2000)
+            (build / "Solutions" / "S1.olean").write_bytes(b"O3" * 2000)
+
+            step0_out = root / "step0"
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+
+            rel_out = root / "release"
+            # Force tight limit so D1 and D2 split into separate <max_bytes tarballs.
+            manifest = pack_topo_tarballs.pack_release(
+                step0_out / "graph.jsonl", src, rel_out,
+                build_dir=build, max_bytes=300, materialize_levels=True,
+            )
+            self.assertTrue(manifest["all_under_limit"])
+            self.assertGreaterEqual(len(manifest["levels"]["level_000"]["src_tarballs"]), 2)
+            self.assertGreaterEqual(len(manifest["levels"]["level_000"]["olean_tarballs"]), 2)
+            self.assertTrue((rel_out / "levels" / "level_000" / "Definitions" / "D1.lean").is_file())
+            self.assertTrue((rel_out / "levels" / "level_001" / "Solutions" / "S1.lean").is_file())
+
+            # Inspect tarball archive paths to verify level directory structure.
+            first_tar = rel_out / "tarballs" / manifest["levels"]["level_000"]["src_tarballs"][0]["file"]
+            with tarfile.open(first_tar, "r:gz") as tf:
+                names = tf.getnames()
+            self.assertTrue(all(n.startswith("level_000/Definitions/") for n in names))
+
+    def test_ab_filter_promotes_beneficial_and_rejects_regressing_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r0 = root / "r_000"
+            r1 = root / "r_001"
+            rule_engine.init_ruleset(r0, mode="empty", from_v="v4.33.1", to_v="v4.34.0")
+            pool = FakePool("v4.34.0")
+
+            proposal = {
+                "renames": [{"old": "OldApi", "new": "NewApi"}],
+                "custom_rules": [
+                    # Beneficial error_regex rule
+                    {"id": "tac_fix", "kind": "error_regex", "error_pattern": "OldTactic",
+                     "pattern": r"\bOldTactic\b", "replacement": "trivial"},
+                    # Regressing rule: rewrites a word present in regression_samples into Regressed
+                    {"id": "bad_rule", "kind": "regex", "pattern": r"\bKeepSafe\b", "replacement": "Regressed"},
+                ],
+            }
+            ab = rule_engine.ab_filter_rules(
+                r0, r1, proposal,
+                verify_fn=lambda m, txt: (pool.check_detailed(m, txt)["ok"], pool.check_detailed(m, txt)["errors"]),
+                failing_samples=[
+                    {"module": "Solutions.F1", "source": "def f1 := OldApi\n", "errors": ["unknown identifier `OldApi`"]},
+                    {"module": "Solutions.F2", "source": "theorem f2 : True := by\n  OldTactic\n", "errors": ["unknown tactic `OldTactic`"]},
+                ],
+                regression_samples=[
+                    {"module": "Solutions.Pass1", "source": "def KeepSafe := 1\n", "errors": []},
+                ],
+            )
+            self.assertEqual(ab["added"].get("renames"), 1)
+            self.assertEqual(ab["added"].get("custom_rules"), 1)
+            self.assertEqual(len(ab["rejected"]), 1)
+            self.assertIn("regressed", ab["rejected"][0]["reason"])
+
+            # Applying promoted r1 fixes F2 automatically.
+            rewritten, edits, _ = rule_engine.apply_ruleset("theorem f2 : True := by\n  OldTactic\n", r1, ["unknown tactic `OldTactic`"])
+            self.assertIn("trivial", rewritten)
+            self.assertTrue(edits)
+
+    def test_rule_gen_loop_end_to_end_step1_to_step3(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+
+            # Batch 1 (size 2): D1 passes unchanged; D2 needs OldApi -> NewApi fix + induces r_001.
+            # Batch 2 (size 4): S1..S4 depend on D1/D2 and use OldApi; r_001 fixes all of Batch 2 -> skips LLM & skips rule synthesis!
+            (src / "Definitions" / "D1.lean").write_text("def d1 := 1\n")
+            (src / "Definitions" / "D2.lean").write_text("def d2 := OldApi\n")
+            (src / "Solutions" / "S1.lean").write_text("import Definitions.D2\ndef s1 := OldApi\n")
+            (src / "Solutions" / "S2.lean").write_text("import Definitions.D1\ndef s2 := OldApi\n")
+            (src / "Solutions" / "S3.lean").write_text("def s3 := 3\n")
+            (src / "Solutions" / "S4.lean").write_text("def s4 := 4\n")
+
+            step0_out = root / "step0"
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+
+            class FakeFixerLLM:
+                def __init__(self):
+                    self.calls = 0
+
+                def chat(self, messages):
+                    self.calls += 1
+                    return {
+                        "content": "```lean\ndef d2 := NewApi\n```",
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                        "total_tokens": 120,
+                        "cost_usd": 0.001,
+                        "latency_s": 0.1,
+                    }
+
+            class FakeRuleGenLLM:
+                def __init__(self):
+                    self.calls = 0
+
+                def chat(self, messages):
+                    self.calls += 1
+                    return {
+                        "content": json.dumps({"renames": [{"old": "OldApi", "new": "NewApi"}]}),
+                        "prompt_tokens": 200,
+                        "completion_tokens": 40,
+                        "total_tokens": 240,
+                        "cost_usd": 0.002,
+                        "latency_s": 0.2,
+                    }
+
+            fixer = FakeFixerLLM()
+            rulegen = FakeRuleGenLLM()
+            out_dir = root / "run_out"
+            args = SimpleNamespace(
+                step0_dir=step0_out,
+                src=src,
+                old_ws=root,
+                new_ws=root,
+                out=out_dir,
+                from_v="v4.33.1",
+                to_v="v4.34.0",
+                secrets=root / "secrets.json",
+                fixer_profile="fixer",
+                rulegen_profile="rule_gen",
+                init_rules="empty",
+                batch_base_size=2,
+                max_batch_size=None,
+                max_batches=None,
+                max_llm_attempts=2,
+                defer_failed=True,
+                max_deferrals=2,
+                regression_sample_size=20,
+                persistent_workers=1,
+                jobs=4,
+                timeout=60,
+                max_tarball_bytes=48_000_000,
+                seed=42,
+            )
+            emitted_old = []
+            emitted_new = []
+
+            def track_emit(ver, rt, rel):
+                (emitted_old if ver == "old" else emitted_new).append(rel)
+                return True, 0.005, 1
+
+            summary = rule_gen_loop.run_loop(
+                args,
+                fixer_client=fixer,
+                rulegen_client=rulegen,
+                old_pool=FakePool("v4.33.1"),
+                new_pool=FakePool("v4.34.0"),
+                emit_fn=track_emit,
+            )
+            # Only D1 and D2 (in_degree > 0) needed old v4.33.1 .oleans; leaves S1..S4 skipped old .olean emission!
+            self.assertEqual(sorted(emitted_old), ["Definitions/D1.lean", "Definitions/D2.lean"])
+            self.assertEqual(len(emitted_new), 6)
+
+            self.assertEqual(summary["batches_completed"], 2)
+            self.assertEqual(summary["final_ruleset"], "r_001")
+            # Batch 1 called fixer once (D2) and rulegen once (to produce r_001).
+            self.assertEqual(fixer.calls, 1)
+            self.assertEqual(rulegen.calls, 1)
+            b1, b2 = summary["batches"]
+            self.assertEqual((b1["unchanged_ok"], b1["fixed_by_llm"]), (1, 1))
+            self.assertTrue(b1["step3"]["ruleset_updated"])
+            self.assertGreater(b1["heartbeats"], 0)
+            # Batch 2 fixed S1 & S2 purely with r_001 -> zero LLM calls, skipped rule synthesis!
+            self.assertEqual((b2["unchanged_ok"], b2["fixed_by_rules"], b2["fixed_by_llm"]), (2, 2, 0))
+            self.assertFalse(b2["step3"]["ruleset_updated"])
+            self.assertTrue(b2["release_tarballs"]["all_under_limit"])
+            self.assertTrue((out_dir / "batches" / "b_001" / "step2_logs.jsonl").is_file())
+            self.assertTrue((out_dir / "rulesets" / "r_001" / "renames.jsonl").is_file())
+
+    def test_rule_gen_loop_selectively_extracts_per_batch_from_sqsh(self):
+        sqsh_files = {
+            "Definitions/D1.lean": "def d1 := 1\n",
+            "Solutions/S1.lean": "import Definitions.D1\ntheorem s1 : True := trivial\n",
+        }
+        extracted_batches = []
+
+        class FakeSqshArchive:
+            backend = "pysquashfs"
+
+            def list_lean_files(self, targets):
+                return [(p[:-5].replace("/", "."), p, len(txt)) for p, txt in sqsh_files.items()]
+
+            def read_text(self, rel_path):
+                return sqsh_files[rel_path]
+
+            def extract_subset(self, rel_paths, dest_root):
+                extracted_batches.append(list(rel_paths))
+                dest_root.mkdir(parents=True, exist_ok=True)
+                for rel in rel_paths:
+                    out = dest_root / rel
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    out.write_text(sqsh_files[rel])
+                return dest_root
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sqsh = root / "fp.sqsh"
+            sqsh.write_bytes(b"sqsh")
+            step0_out = root / "step0"
+            arch = FakeSqshArchive()
+            fp_step0_graph.build_step0(
+                sqsh, step0_out, ("Definitions", "Theorems", "Solutions"),
+                workers=1, archive=arch,
+            )
+
+            out_dir = root / "run_sqsh"
+            args = SimpleNamespace(
+                step0_dir=step0_out, src=sqsh, sqsh_prefix="", keep_staged_src=False,
+                old_ws=root, new_ws=root, out=out_dir, from_v="v4.33.1", to_v="v4.34.0",
+                secrets=root / "secrets.json", fixer_profile="fixer", rulegen_profile="rule_gen",
+                init_rules="empty", batch_base_size=1, max_batch_size=None, max_batches=None,
+                max_llm_attempts=1, defer_failed=True, max_deferrals=1,
+                regression_sample_size=10, persistent_workers=1, timeout=60,
+                max_tarball_bytes=48_000_000, seed=42,
+            )
+            summary = rule_gen_loop.run_loop(
+                args,
+                fixer_client=SimpleNamespace(chat=lambda m: None),
+                rulegen_client=SimpleNamespace(chat=lambda m: None),
+                old_pool=FakePool("v4.33.1"),
+                new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.005, 1),
+                sqsh_archive=arch,
+            )
+            self.assertEqual(summary["batches_completed"], 2)
+            # Only 1 file extracted per batch, never both at once, and staging dirs cleaned up.
+            self.assertEqual(extracted_batches, [["Definitions/D1.lean"], ["Solutions/S1.lean"]])
+            self.assertFalse((out_dir / "batch_src_staging" / "b_001").exists())
+            self.assertFalse((out_dir / "batch_src_staging" / "b_002").exists())
+
+
+def _make_args(step0_out, src, out_dir, root, **kw):
+    base = dict(
+        step0_dir=step0_out, src=src, old_ws=root, new_ws=root, out=out_dir,
+        from_v="v4.33.1", to_v="v4.34.0", secrets=root / "secrets.json",
+        fixer_profile="fixer", rulegen_profile="rule_gen", init_rules="empty",
+        batch_base_size=1, max_batch_size=1, max_batches=None, max_llm_attempts=1,
+        defer_failed=True, max_deferrals=2, regression_sample_size=10,
+        persistent_workers=1, jobs=1, timeout=60, max_tarball_bytes=48_000_000, seed=42,
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+def _llm_resp(content):
+    return {"content": content, "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2,
+            "cost_usd": 0.0, "latency_s": 0.0}
+
+
+def _chain_corpus(root: Path) -> tuple[Path, Path]:
+    """D1 (broken under v4.34: OldApi) <- S1 (imports D1, passes)."""
+    src = root / "fp"
+    for d in ("Definitions", "Theorems", "Solutions"):
+        (src / d).mkdir(parents=True)
+    (src / "Definitions" / "D1.lean").write_text("def d1 := OldApi\n")
+    (src / "Solutions" / "S1.lean").write_text("import Definitions.D1\ndef s1 := 1\n")
+    step0_out = root / "step0"
+    fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+    return src, step0_out
+
+
+def _statuses(out_dir: Path) -> dict:
+    st = {}
+    for p in sorted((out_dir / "batches").glob("b_*/step2_logs.jsonl")):
+        for line in p.read_text().splitlines():
+            r = json.loads(line)
+            st.setdefault(r["module"], []).append(r["status"])
+    return st
+
+
+class RobustnessTests(unittest.TestCase):
+    def test_llm_api_retries_network_errors_and_honors_retry_after(self):
+        import io
+        import urllib.error
+        from unittest.mock import patch
+        cfg = llm_api.EndpointConfig(profile="p", base_url="https://x.example/v1", api_key="k", model="m")
+        sleeps = []
+        client = llm_api.LLMClient(cfg, max_retries=4, sleep_fn=sleeps.append)
+
+        class OkResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": "hi"}}], "usage": {}}).encode()
+
+        err429 = urllib.error.HTTPError("u", 429, "rate", {"Retry-After": "7"}, io.BytesIO(b""))
+        with patch("urllib.request.urlopen", side_effect=[ConnectionResetError("reset"), err429, OkResp()]):
+            out = client.chat([{"role": "user", "content": "x"}])
+        self.assertEqual(out["content"], "hi")
+        self.assertEqual(len(sleeps), 2)
+        self.assertGreaterEqual(sleeps[1], 7.0)
+
+        # Non-retryable 4xx fails immediately (no sleep), with retryable=False.
+        sleeps.clear()
+        err400 = urllib.error.HTTPError("u", 400, "bad", {}, io.BytesIO(b"context too long"))
+        with patch("urllib.request.urlopen", side_effect=[err400]):
+            with self.assertRaises(llm_api.LLMError) as cm:
+                client.chat([{"role": "user", "content": "x"}])
+        self.assertFalse(cm.exception.retryable)
+        self.assertEqual(sleeps, [])
+
+    def test_llm_failures_do_not_abort_run_and_deferred_files_are_drained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+
+            def boom(_m):
+                raise llm_api.LLMError("HTTP 400: context too long", retryable=False)
+
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root),
+                fixer_client=SimpleNamespace(chat=boom),
+                rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp("not json at all")),
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            st = _statuses(out_dir)
+            # D1 retried in b_002 and a drain batch, then gets a final llm_error status; S1 is blocked.
+            self.assertEqual(st["Definitions.D1"][-1], "llm_error")
+            self.assertEqual(st["Solutions.S1"][-1], "blocked")
+            self.assertGreaterEqual(summary["drain_batches"], 1)
+            self.assertEqual(summary["final_status_counts"], {"blocked": 1, "error": 1})
+            self.assertTrue(any("rule_gen" in b["step3"].get("error", "") for b in summary["batches"]))
+            self.assertEqual(summary["final_ruleset"], "r_000")
+
+    def test_deferred_files_resolved_in_drain_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+            calls = {"n": 0}
+
+            def flaky_fixer(_m):
+                calls["n"] += 1
+                if calls["n"] <= 2:
+                    return _llm_resp("```lean\ndef d1 := OldApi\n```")
+                return _llm_resp("```lean\ndef d1 := NewApi\n```")
+
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root),
+                fixer_client=SimpleNamespace(chat=flaky_fixer),
+                rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp("{}")),
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            st = _statuses(out_dir)
+            self.assertEqual(st["Definitions.D1"], ["deferred", "deferred", "fixed_by_llm"])
+            self.assertEqual(st["Solutions.S1"], ["deferred_dep", "unchanged_ok"])
+            self.assertEqual(summary["drain_batches"], 1)
+            self.assertEqual(summary["final_status_counts"], {"ok": 2})
+
+    def test_olean_emit_failure_blocks_dependents(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            (src / "Definitions" / "D1.lean").write_text("def d1 := 1\n")
+            (src / "Solutions" / "S1.lean").write_text("import Definitions.D1\ndef s1 := 1\n")
+            step0_out = root / "step0"
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+
+            def emit(ver, rt, rel):
+                return (not (ver == "new" and rel == "Definitions/D1.lean")), 0.0, 1
+
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root),
+                fixer_client=SimpleNamespace(chat=lambda m: None),
+                rulegen_client=SimpleNamespace(chat=lambda m: None),
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"), emit_fn=emit,
+            )
+            st = _statuses(out_dir)
+            self.assertEqual(st["Definitions.D1"], ["olean_emit_failed"])
+            self.assertEqual(st["Solutions.S1"], ["blocked"])
+            self.assertEqual(summary["batches"][0]["olean_emit_failed"], 1)
+
+            # Old-side emit failure blocks dependents at the source stage.
+            out2 = root / "out2"
+            rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out2, root),
+                fixer_client=SimpleNamespace(chat=lambda m: None),
+                rulegen_client=SimpleNamespace(chat=lambda m: None),
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (ver != "old", 0.0, 1),
+            )
+            self.assertEqual(_statuses(out2)["Solutions.S1"], ["source_blocked"])
+
+    def test_resume_continues_after_last_completed_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+            (src / "Definitions" / "D1.lean").write_text("def d1 := 1\n")
+            (src / "Solutions" / "S1.lean").write_text("import Definitions.D1\ndef s1 := OldApi\n")
+            out_dir = root / "out"
+
+            def crash(_m):
+                raise KeyboardInterrupt  # not an Exception: simulates the job being killed in b_002
+
+            with self.assertRaises(KeyboardInterrupt):
+                rule_gen_loop.run_loop(
+                    _make_args(step0_out, src, out_dir, root),
+                    fixer_client=SimpleNamespace(chat=crash),
+                    rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp("{}")),
+                    old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                    emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+                )
+            self.assertTrue((out_dir / "loop_state.json").is_file())
+            marker = out_dir / "rulesets" / "r_000" / "marker.txt"
+            marker.write_text("kept")
+
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root, resume=True),
+                fixer_client=SimpleNamespace(chat=lambda m: _llm_resp("```lean\ndef s1 := NewApi\n```")),
+                rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp("{}")),
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            self.assertTrue(marker.is_file())  # r_000 not wiped
+            self.assertEqual(summary["resumed_after_batch"], 1)
+            self.assertEqual(summary["batches_completed"], 2)
+            self.assertEqual(_statuses(out_dir)["Solutions.S1"], ["fixed_by_llm"])
+            self.assertEqual(summary["final_status_counts"], {"ok": 2})
+
+    def test_failing_samples_use_original_text_and_llm_fixes_join_regression_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            (src / "Definitions" / "D1.lean").write_text("def d1 := OldApi\n")
+            (src / "Solutions" / "S1.lean").write_text("def s1 := OldTactic\n")
+            step0_out = root / "step0"
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+            captured = []
+            orig_ab = rule_engine.ab_filter_rules
+
+            def spy(*a, **kw):
+                captured.append(kw)
+                return orig_ab(*a, **kw)
+
+            fixes = {"OldApi": "def d1 := NewApi\n", "OldTactic": "def s1 := 2\n"}
+
+            def fixer(msgs):
+                body = msgs[-1]["content"]
+                return _llm_resp("```lean\n" + next(v for k, v in fixes.items() if k in body) + "```")
+
+            from unittest.mock import patch
+            with patch.object(rule_engine, "ab_filter_rules", side_effect=spy):
+                rule_gen_loop.run_loop(
+                    _make_args(step0_out, src, root / "out", root),
+                    fixer_client=SimpleNamespace(chat=fixer),
+                    rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp('{"renames": [{"old": "OldApi", "new": "NewApi"}]}')),
+                    old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                    emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+                )
+            self.assertEqual(len(captured), 2)
+            self.assertEqual(captured[0]["failing_samples"][0]["source"], "def d1 := OldApi\n")
+            # Batch 2: the LLM-fixed D1 (its verified fixed text) is a regression sample.
+            self.assertIn({"module": "Definitions.D1", "source": "def d1 := NewApi\n",
+                           "errors": ["1:0: unknown identifier `OldApi`"]},
+                          captured[1]["regression_samples"])
+
+
+class RuleEngineSafetyTests(unittest.TestCase):
+    def test_combined_ab_gate_falls_back_greedily(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r0, r1 = root / "r_000", root / "r_001"
+            rule_engine.init_ruleset(r0, mode="empty")
+
+            def verify(mod, text):
+                errs = ["foo"] * text.count("Foo")
+                if mod == "F2":
+                    errs += ["bar"] * text.count("Bar")
+                if mod == "F1":
+                    errs += ["baz", "baz"] * text.count("Baz")  # Baz is badly wrong in F1's context
+                return not errs, errs
+
+            proposal = {
+                "renames": [{"old": "Foo", "new": "Bar"}],                       # A: fixes F1 alone
+                "custom_rules": [{"id": "b2c", "kind": "regex", "pattern": r"\bBar\b", "replacement": "Baz"}],  # B: fixes F2 alone
+            }
+            ab = rule_engine.ab_filter_rules(
+                r0, r1, proposal, verify_fn=verify,
+                failing_samples=[{"module": "F1", "source": "def x := Foo\n", "errors": []},
+                                 {"module": "F2", "source": "def y := Bar\n", "errors": []}],
+                regression_samples=[{"module": "P", "source": "def p := 1\n", "errors": []}],
+            )
+            self.assertTrue(ab["greedy_fallback"])
+            self.assertEqual(ab["added"].get("renames"), 1)
+            self.assertFalse(ab["added"].get("custom_rules"))
+            self.assertTrue(any(r["reason"].startswith("combined_regression") for r in ab["rejected"]))
+
+    def test_custom_fixers_are_isolated_bounded_and_accumulate(self):
+        import os
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            r0, r1, r2 = root / "r_000", root / "r_001", root / "r_002"
+            rule_engine.init_ruleset(r0, mode="empty")
+            fx1 = ("import os\ndef apply_fixers(src, errors):\n"
+                   "    return src.replace('A', 'B') + '-- key=' + os.environ.get('SECRET_API_KEY', 'none') + '\\n', []\n")
+            fx2 = "def apply_fixers(src, errors):\n    return src.replace('B', 'C'), [{'kind': 'fx2'}]\n"
+            rule_engine.clone_and_extend_ruleset(r0, r1, {"custom_fixers_py": fx1})
+            rule_engine.clone_and_extend_ruleset(r1, r2, {"custom_fixers_py": fx2})
+            self.assertEqual([p.name for p in rule_engine.list_fixer_scripts(r2)],
+                             ["custom_fixers_001.py", "custom_fixers_002.py"])
+            with patch.dict(os.environ, {"SECRET_API_KEY": "sk-leak"}):
+                out, edits, _ = rule_engine.apply_ruleset("A\n", r2, [])
+            self.assertTrue(out.startswith("C\n"))
+            self.assertIn("key=none", out)
+            self.assertNotIn("sk-leak", out)
+
+            # sys.exit and infinite loops cannot kill or hang the caller.
+            bad = root / "r_bad"
+            rule_engine.init_ruleset(bad, mode="empty")
+            (bad / "custom_fixers_001.py").write_text("import sys\ndef apply_fixers(src, errors):\n    sys.exit(3)\n")
+            out, edits, _ = rule_engine.apply_ruleset("A\n", bad, [])
+            self.assertEqual(out, "A\n")
+            self.assertTrue(any(e["kind"] == "custom_fixers_error" for e in edits))
+            (bad / "custom_fixers_001.py").write_text("def apply_fixers(src, errors):\n    while True:\n        pass\n")
+            with patch.object(rule_engine, "FIXER_TIMEOUT_S", 1.0):
+                with patch.object(rule_engine._run_custom_fixer_scripts, "__defaults__", (1.0,)):
+                    out, edits, _ = rule_engine.apply_ruleset("A\n", bad, [])
+            self.assertEqual(out, "A\n")
+            self.assertTrue(any("timeout" in e.get("error", "") for e in edits))
+
+    def test_catastrophic_regex_rule_rejected(self):
+        from unittest.mock import patch
+        with patch.object(rule_engine, "_regex_mod", None):  # force the subprocess+timeout fallback
+            self.assertFalse(rule_engine.regex_rule_is_sane({"pattern": r"(a+)+$", "replacement": "x"}, timeout=1.0))
+        self.assertFalse(rule_engine.regex_rule_is_sane({"pattern": r"(", "replacement": "x"}))
+        self.assertTrue(rule_engine.regex_rule_is_sane({"pattern": r"\bOldTactic\b", "replacement": "simp"}))
+
+    def test_pack_skips_single_oversized_file(self):
+        import os
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            big = root / "big.olean"
+            big.write_bytes(os.urandom(5000))  # incompressible
+            small = root / "small.lean"
+            small.write_text("def x := 1\n")
+            skipped = []
+            tars = pack_topo_tarballs.pack_items_under_limit(
+                [(big, "lvl/big.olean"), (small, "lvl/small.lean")], root / "tars", "p", 2000, skipped,
+            )
+            self.assertEqual([s["member"] for s in skipped], ["lvl/big.olean"])
+            self.assertEqual([t["members"] for t in tars], [["lvl/small.lean"]])
+            self.assertTrue(all(t["bytes"] < 2000 for t in tars))

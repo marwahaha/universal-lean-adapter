@@ -8,6 +8,9 @@ from difflib import SequenceMatcher
 from pathlib import Path
 
 from data import file_key
+from _external import require  # reward / prepare_round7 come from $LEAN_MIGRATE_ROOT/train
+require("prepare_round7")
+require("reward")
 from prepare_round7 import module, rows, write
 from reward import publish
 from windows import DECL, diff_windows, window_prompt
@@ -96,7 +99,7 @@ def stage(source, output, exclusions, tokenizer):
     with (output / "mathlib-history-windows.jsonl").open("x") as windows:
         for row in rows(source):
             counts["raw_pairs"] += 1
-            name = module(row)
+            name = file_key(module(row))
             if name in excluded:
                 counts["eval_overlap"] += 1
                 continue

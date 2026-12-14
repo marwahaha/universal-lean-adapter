@@ -12,6 +12,8 @@ from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
 from trl import GRPOConfig, GRPOTrainer
 
 from data import rules_rewriter
+from _external import require  # reward / prepare_round7 come from $LEAN_MIGRATE_ROOT/train
+require("reward")
 from reward import LocalVerifier, QueueVerifier, migration_verifier, parallel_reward
 from sft_checkpoint import sft_resume_checkpoint
 from training import RewardCSV, load_training_data, lora_config, parser, training_options

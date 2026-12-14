@@ -14,7 +14,7 @@ def main():
     ap.add_argument("--rules", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "rules", "v4.33.1-v4.34.0"),
                     help="mechanical rules; statement edits they would make are allowed by the reward")
     ap.add_argument("--cache", default=os.path.expanduser("~/.cache/lm-verify-before"),
-                    help="cache of the original file's errors, keyed by content")
+                    help="cache of the original file's errors, keyed by content, env, toolchain, build and rules")
     ap.add_argument("--timeout", type=int, default=600); ap.add_argument("candidate")
     a = ap.parse_args()
     env = os.path.abspath(a.env)
@@ -55,7 +55,11 @@ def main():
         rules = Rules(a.rules, {"removed_alias", "new_deprecation", "type_match"})
         before = open(a.before).read()
         # the unmodified file's own v4.34.0 errors, cached by content hash (teacher retries reuse them)
-        key = hashlib.sha256((a.module + "\0" + before).encode()).hexdigest()[:32]
+        # keyed by everything that changes those errors: module, content, env + its toolchain, build dir, rules
+        tc = os.path.join(env, "lean-toolchain")
+        toolchain = open(tc).read().strip() if os.path.exists(tc) else ""
+        key = hashlib.sha256("\0".join([a.module, before, env, toolchain, os.path.abspath(a.build),
+                                        os.path.abspath(a.rules)]).encode()).hexdigest()[:32]
         cp = os.path.join(a.cache, key + ".json")
         if os.path.exists(cp):
             rb = json.load(open(cp))

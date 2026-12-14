@@ -1,0 +1,791 @@
+#!/usr/bin/env python3
+"""Steps 1-3: Topological batch compilation (v4.33.1 -> v4.34.0), LLM repair,
+iterative ruleset synthesis (r_0 -> r_1 -> ... -> r_m), A/B regression gating, and <50MB releases.
+
+  python3 scripts/rule_gen_loop.py --step0-dir out/step0_fp --src CORPUS \\
+      --old-ws WS/v4.33.1 --new-ws WS/v4.34.0 --out out/rule_gen \\
+      --secrets secrets.json [--init-rules empty] [--batch-base-size 100] [--resume]
+
+Per-batch loop state is checkpointed to OUT/loop_state.json; `--resume` continues after the last
+completed batch. Files still deferred after the last batch are retried in extra "drain" batches
+(bounded by --max-deferrals) so every module ends with a final status.
+"""
+import argparse
+import concurrent.futures as cf
+import json
+import os
+import random
+import resource
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(HERE))
+
+import lean_worker_pool
+import llm_api
+import pack_topo_tarballs
+import rule_engine
+import squashfs_reader
+from progress import ProgressTracker, log_line
+from reward import forbidden_counts, headers
+
+
+def _max_rss_kb() -> int:
+    # ru_maxrss is bytes on macOS and KiB on Linux.
+    val = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    child = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    raw = max(val, child)
+    return raw // 1024 if sys.platform == "darwin" else raw
+
+
+def _emit_olean(lean_bin: str, env: dict, root: Path, rel_path: str, build_dir: Path,
+                timeout: float) -> tuple[bool, float, int]:
+    """Compile a single passing .lean file to emit its .olean/.ilean into build_dir."""
+    src_file = root / rel_path
+    stem = rel_path[:-5]
+    out_olean = build_dir / (stem + ".olean")
+    out_olean.parent.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    try:
+        proc = subprocess.run(
+            [lean_bin, f"--root={root}", "--json", "-o", str(out_olean), str(src_file)],
+            env=env, capture_output=True, text=True, timeout=timeout,
+        )
+        return proc.returncode == 0 and out_olean.is_file(), round(time.monotonic() - t0, 3), 1
+    except subprocess.TimeoutExpired:
+        return False, round(time.monotonic() - t0, 3), 1
+
+
+def _build_fixer_messages(module: str, source: str, errors: list[str],
+                          from_v: str, to_v: str, attempt: int) -> list[dict]:
+    err_txt = "\n".join(str(e) for e in errors[:20])
+    return [
+        {
+            "role": "system",
+            "content": (
+                f"You are an expert Lean 4 / Mathlib migration engineer upgrading code from {from_v} to {to_v}. "
+                "Fix the compiler errors without changing any theorem/lemma statements or adding `sorry`, `admit`, "
+                "`axiom`, or `native_decide`. Return ONLY the complete updated Lean file inside a ```lean``` block."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Module: `{module}` (attempt {attempt})\n\n"
+                f"Lean {to_v} compiler errors:\n```\n{err_txt}\n```\n\n"
+                f"Current Lean source:\n```lean\n{source}\n```"
+            ),
+        },
+    ]
+
+
+def _build_rulegen_messages(from_v: str, to_v: str, batch_idx: int,
+                            prev_summary: dict, repairs: list[dict],
+                            unresolved: list[dict]) -> list[dict]:
+    repair_samples = []
+    for r in repairs[:15]:
+        repair_samples.append({
+            "module": r["module"],
+            "errors_before": r["errors_before"][:6],
+            "before_excerpt": r["before"][:1800],
+            "after_excerpt": r["after"][:1800],
+        })
+    unresolved_samples = [
+        {"module": u["module"], "errors": u["errors"][:6]}
+        for u in unresolved[:15]
+    ]
+    schema_doc = (
+        "Return a single JSON object with any subset of these keys:\n"
+        '- "renames": [{"old": "Old.Const", "new": "New.Const", "kind": "removed_alias"}]\n'
+        '- "modules": [{"old": "Mathlib.Old.Mod", "new": "Mathlib.New.Mod"}]\n'
+        '- "arg_rules": [{"old": "Fn", "kind": "drop_arg"|"prepend_args"|"permute"|"app1"|"swap2", ...}]\n'
+        '- "custom_rules": [{"id": "short_name", "kind": "regex"|"error_regex", '
+        '"error_pattern": "regex on error (if error_regex)", "pattern": "python regex on code", '
+        '"replacement": "replacement string", "note": "why"}]\n'
+        '- "custom_fixers_py": optional Python module string defining `apply_fixers(src: str, errors: list[str]) -> tuple[str, list[dict]]`\n'
+        "Only propose generalizable, non-file-specific rules that will NOT break unrelated Lean files."
+    )
+    return [
+        {
+            "role": "system",
+            "content": (
+                f"You synthesize generalizable deterministic Lean {from_v} -> {to_v} migration rulesets "
+                "from verified repair diffs and compiler diagnostics. Return valid JSON only."
+            ),
+        },
+        {
+            "role": "user",
+            "content": (
+                f"Batch {batch_idx} summary.\n"
+                f"Previous ruleset summary: {json.dumps(prev_summary)}\n\n"
+                f"{schema_doc}\n\n"
+                f"Verified LLM repair pairs ({len(repairs)} total, showing {len(repair_samples)}):\n"
+                f"{json.dumps(repair_samples, ensure_ascii=False)}\n\n"
+                f"Remaining unresolved failures ({len(unresolved)} total, showing {len(unresolved_samples)}):\n"
+                f"{json.dumps(unresolved_samples, ensure_ascii=False)}"
+            ),
+        },
+    ]
+
+
+def load_graph_ordered(step0_dir: Path) -> tuple[list[dict], dict[str, dict]]:
+    rows = []
+    by_mod = {}
+    for line in (step0_dir / "graph.jsonl").read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        r = json.loads(line)
+        rows.append(r)
+        by_mod[r["module"]] = r
+    rows.sort(key=lambda r: r["topo_rank"])
+    return rows, by_mod
+
+
+def make_doubling_batches(rows: list[dict], base_size: int, max_batch_size: int | None = None,
+                          max_batches: int | None = None) -> list[list[dict]]:
+    batches = []
+    idx = 0
+    cap = base_size
+    while idx < len(rows):
+        if max_batches is not None and len(batches) >= max_batches:
+            break
+        end = min(len(rows), idx + cap)
+        batches.append(rows[idx:end])
+        idx = end
+        cap *= 2
+        if max_batch_size is not None:
+            cap = min(cap, max_batch_size)
+    return batches
+
+
+def run_loop(args, *, fixer_client=None, rulegen_client=None,
+             old_pool=None, new_pool=None, emit_fn=None, sqsh_archive=None) -> dict:
+    t_loop = time.monotonic()
+    out_dir: Path = args.out.resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    src_arg: Path = args.src.resolve()
+    use_sqsh = sqsh_archive is not None or squashfs_reader.is_squashfs_path(src_arg)
+    own_sqsh = False
+    if use_sqsh and sqsh_archive is None:
+        sqsh_archive = squashfs_reader.SquashFSArchive(src_arg, prefix=getattr(args, "sqsh_prefix", ""))
+        own_sqsh = True
+    elif not use_sqsh:
+        src_arg = squashfs_reader.resolve_corpus_dir(src_arg)
+
+    mig_src = out_dir / "migrated_src"
+    build_old = out_dir / "build_old"
+    build_new = out_dir / "build_new"
+    rulesets_dir = out_dir / "rulesets"
+    releases_dir = out_dir / "releases"
+    batches_dir = out_dir / "batches"
+    staging_root = out_dir / "batch_src_staging"
+    for d in (mig_src, build_old, build_new, rulesets_dir, releases_dir, batches_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    rows, _ = load_graph_ordered(args.step0_dir)
+    batches = make_doubling_batches(
+        rows, args.batch_base_size,
+        max_batch_size=args.max_batch_size, max_batches=args.max_batches,
+    )
+
+    if fixer_client is None:
+        fixer_client = llm_api.LLMClient(llm_api.load_endpoint(args.secrets, args.fixer_profile))
+    if rulegen_client is None:
+        rulegen_client = llm_api.LLMClient(llm_api.load_endpoint(args.secrets, args.rulegen_profile))
+
+    own_pools = old_pool is None or new_pool is None
+    if own_pools:
+        old_lean, old_env = lean_worker_pool.resolve_lean_env(args.old_ws, str(build_old))
+        new_lean, new_env = lean_worker_pool.resolve_lean_env(args.new_ws, str(build_new))
+        if old_pool is None:
+            old_pool = lean_worker_pool.LeanWorkerPool(
+                args.old_ws, args.persistent_workers, lean_bin=old_lean, env=old_env,
+            )
+        if new_pool is None:
+            new_pool = lean_worker_pool.LeanWorkerPool(
+                args.new_ws, args.persistent_workers, lean_bin=new_lean, env=new_env,
+            )
+        if emit_fn is None:
+            def _default_emit(ver, root, rel_path):
+                if ver == "old":
+                    return _emit_olean(old_lean, old_env, root, rel_path, build_old, args.timeout)
+                return _emit_olean(new_lean, new_env, root, rel_path, build_new, args.timeout)
+            emit_fn = _default_emit
+    elif emit_fn is None:
+        def emit_fn(ver, root, rel_path):
+            return True, 0.0, 0
+
+    r0_dir = rulesets_dir / "r_000"
+    state_path = out_dir / "loop_state.json"
+    batch_params = {"batch_base_size": args.batch_base_size, "max_batch_size": args.max_batch_size,
+                    "num_batches": len(batches)}
+
+    old_status: dict[str, str] = {}
+    new_status: dict[str, str] = {}
+    defer_counts: dict[str, int] = {}
+    deferred_queue: list[dict] = []
+    # [{"module", "path", "kind": unchanged|rules|llm, "errors"}] from b_1..b_{i-1} for regression tests.
+    # Sources are loaded lazily at sampling time (original text, or the verified LLM fix for kind=llm).
+    passing_history: list[dict] = []
+    all_batch_summaries = []
+    completed = 0
+    current_ruleset_idx = 0
+
+    if getattr(args, "resume", False) and state_path.is_file():
+        st = json.loads(state_path.read_text(encoding="utf-8"))
+        if st.get("batch_params") != batch_params:
+            raise ValueError(f"--resume: batch parameters changed ({st.get('batch_params')} != {batch_params})")
+        completed = int(st["completed_batches"])
+        current_ruleset_idx = int(st["current_ruleset_idx"])
+        old_status, new_status = st["old_status"], st["new_status"]
+        defer_counts, deferred_queue = st["defer_counts"], st["deferred_queue"]
+        passing_history = st["passing_history"]
+        for i in range(1, completed + 1):
+            bs = batches_dir / f"b_{i:03d}" / "batch_summary.json"
+            if bs.is_file():
+                all_batch_summaries.append(json.loads(bs.read_text(encoding="utf-8")))
+        log_line("rule_gen_loop", f"resuming after batch b_{completed:03d} with r_{current_ruleset_idx:03d}")
+    elif getattr(args, "resume", False) and r0_dir.is_dir():
+        log_line("rule_gen_loop", f"--resume: no {state_path.name}; starting at b_001 with existing r_000")
+    else:
+        rule_engine.init_ruleset(r0_dir, mode=args.init_rules, from_v=args.from_v, to_v=args.to_v)
+    current_ruleset = rulesets_dir / f"r_{current_ruleset_idx:03d}"
+    if not current_ruleset.is_dir():
+        raise FileNotFoundError(f"ruleset {current_ruleset} missing")
+    rng = random.Random(args.seed + completed)
+
+    def _read_orig(rel: str) -> str:
+        if use_sqsh:
+            return sqsh_archive.read_text(rel)
+        return (src_arg / rel).read_text(encoding="utf-8")
+
+    def _load_regression_sample(entry: dict) -> dict | None:
+        try:
+            if entry.get("kind") == "llm":
+                src_text = (mig_src / entry["path"]).read_text(encoding="utf-8")
+            else:
+                src_text = _read_orig(entry["path"])
+        except (OSError, KeyError, subprocess.SubprocessError):
+            return None
+        return {"module": entry["module"], "source": src_text, "errors": entry.get("errors") or []}
+
+    def _save_state(n_done: int):
+        tmp = state_path.with_suffix(".json.partial")
+        tmp.write_text(json.dumps({
+            "batch_params": batch_params,
+            "completed_batches": n_done,
+            "current_ruleset_idx": current_ruleset_idx,
+            "old_status": old_status,
+            "new_status": new_status,
+            "defer_counts": defer_counts,
+            "deferred_queue": deferred_queue,
+            "passing_history": passing_history,
+        }) + "\n", encoding="utf-8")
+        tmp.replace(state_path)
+
+    b_idx = completed
+    try:
+        # Regular batches first, then "drain" batches for files still deferred after the last batch.
+        # Each deferral increments defer_counts (capped by --max-deferrals), so draining terminates.
+        while b_idx < len(batches) or deferred_queue:
+            is_drain = b_idx >= len(batches)
+            batch_rows = [] if is_drain else batches[b_idx]
+            b_idx += 1
+            b_tag = f"b_{b_idx:03d}"
+            b_out = batches_dir / b_tag
+            b_out.mkdir(parents=True, exist_ok=True)
+            log_line("rule_gen_loop", f"=== Batch {b_tag} ({len(batch_rows)} new + {len(deferred_queue)} deferred) "
+                     f"using ruleset r_{current_ruleset_idx:03d} ===")
+
+            # Merge any deferred items from previous batch ahead of batch_rows (keeping topo order).
+            seen_b = set()
+            work_items = []
+            for item in [*deferred_queue, *batch_rows]:
+                if item["module"] not in seen_b:
+                    seen_b.add(item["module"])
+                    work_items.append(item)
+            deferred_queue = []
+
+            batch_src_dir = src_arg
+            batch_stage_dir = None
+            if use_sqsh:
+                batch_stage_dir = staging_root / b_tag
+                shutil.rmtree(batch_stage_dir, ignore_errors=True)
+                log_line("rule_gen_loop", f"[{b_tag}] selectively extracting {len(work_items)} files from {src_arg.name}")
+                sqsh_archive.extract_subset([r["path"] for r in work_items], batch_stage_dir)
+                batch_src_dir = batch_stage_dir
+
+            tracker = ProgressTracker(f"step1_2:{b_tag}", total=len(work_items), interval_s=15.0, heartbeat_s=30.0)
+            tracker.start(detail=f"ruleset=r_{current_ruleset_idx:03d} jobs={getattr(args, 'jobs', 1)}")
+
+            batch_logs = []
+            repairs_for_rulegen = []
+            unresolved_for_rulegen = []
+            next_deferred = []
+            needed_llm = False
+            state_lock = threading.Lock()
+            b_stats = {
+                "batch": b_tag,
+                "ruleset_used": f"r_{current_ruleset_idx:03d}",
+                "total": len(work_items),
+                "old_ok": 0,
+                "old_failed": 0,
+                "unchanged_ok": 0,
+                "fixed_by_rules": 0,
+                "fixed_by_llm": 0,
+                "deferred": 0,
+                "blocked": 0,
+                "failed": 0,
+                "llm_errors": 0,
+                "olean_emit_failed": 0,
+                "drain_pass": is_drain,
+                "lean_calls": 0,
+                "kernel_wall_s": 0.0,
+                "heartbeats": 0,
+                "llm_calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "total_tokens": 0,
+                "cost_usd": 0.0,
+            }
+
+            def _process_one(row: dict):
+                nonlocal needed_llm
+                mod, rel = row["module"], row["path"]
+                tracker.begin_item(mod)
+                t_mod = time.monotonic()
+                src_file = batch_src_dir / rel
+                orig_text = src_file.read_text(encoding="utf-8") if src_file.is_file() else ""
+
+                rec = {
+                    "batch": b_tag,
+                    "module": mod,
+                    "path": rel,
+                    "depth": row.get("depth", 0),
+                    "topo_rank": row.get("topo_rank", 0),
+                    "ruleset": f"r_{current_ruleset_idx:03d}",
+                    "lean_calls": 0,
+                    "kernel_wall_s": 0.0,
+                    "heartbeats": 0,
+                    "llm_calls": 0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "total_tokens": 0,
+                    "cost_usd": 0.0,
+                    "rule_edits": [],
+                }
+
+                def _finalize(status_str: str, step_extra: str = ""):
+                    rec["status"] = status_str
+                    rec["kernel_wall_s"] = round(rec["kernel_wall_s"], 3)
+                    rec["wall_s"] = round(time.monotonic() - t_mod, 3)
+                    rec["max_rss_kb"] = _max_rss_kb()
+                    with state_lock:
+                        for k in ("lean_calls", "heartbeats", "llm_calls", "prompt_tokens", "completion_tokens", "total_tokens"):
+                            b_stats[k] += rec[k]
+                        b_stats["kernel_wall_s"] = round(b_stats["kernel_wall_s"] + rec["kernel_wall_s"], 3)
+                        b_stats["cost_usd"] = round(b_stats["cost_usd"] + rec["cost_usd"], 8)
+                        batch_logs.append(rec)
+                        llm_cnt = b_stats["fixed_by_llm"]
+                    tracker.end_item(mod)
+                    tracker.step(1, item=mod, extra=step_extra or f"{status_str} llm={llm_cnt}")
+
+                with state_lock:
+                    bad_old_dep = next((d for d in row.get("deps", ()) if old_status.get(d) != "ok"), None)
+                if bad_old_dep or not orig_text:
+                    with state_lock:
+                        old_status[mod] = "blocked"
+                        new_status[mod] = "blocked"
+                        b_stats["old_failed"] += 1
+                        b_stats["blocked"] += 1
+                    rec["blocked_by"] = bad_old_dep or "missing_file"
+                    _finalize("source_blocked")
+                    return
+
+                # Step 1: Compile with v4.33.1; only emit old .olean if imported downstream (in_degree > 0).
+                d_old = old_pool.check_detailed(mod, orig_text, timeout=args.timeout)
+                rec["lean_calls"] += d_old["lean_calls"]
+                rec["kernel_wall_s"] += d_old["kernel_wall_s"]
+                rec["heartbeats"] += d_old["heartbeats"]
+                if not d_old["ok"]:
+                    with state_lock:
+                        old_status[mod] = "error"
+                        new_status[mod] = "source_error"
+                        b_stats["old_failed"] += 1
+                    rec["old_errors"] = d_old["errors"][:5]
+                    _finalize("source_error")
+                    return
+
+                def _emit(ver: str, root: Path) -> bool:
+                    ok_e, e_s, e_c = emit_fn(ver, root, rel)
+                    rec["lean_calls"] += e_c
+                    rec["kernel_wall_s"] += e_s
+                    if not ok_e:
+                        rec.setdefault("olean_emit_failed", []).append(ver)
+                    return bool(ok_e)
+
+                old_emit_ok = True
+                if getattr(args, "emit_all_old_oleans", False) or row.get("in_degree", 1) > 0:
+                    old_emit_ok = _emit("old", batch_src_dir)
+                with state_lock:
+                    # Without its old .olean, dependents cannot compile under v4.33.1 -> block them.
+                    old_status[mod] = "ok" if old_emit_ok else "olean_emit_failed"
+                    b_stats["old_ok"] += 1
+                    if not old_emit_ok:
+                        b_stats["olean_emit_failed"] += 1
+                    bad_new_dep = next((d for d in row.get("deps", ()) if new_status.get(d) != "ok"), None)
+
+                if bad_new_dep:
+                    with state_lock:
+                        # Only defer on a dependency that is still pending (deferred); a final failure
+                        # (error / blocked / olean_emit_failed / source_error) can never unblock us.
+                        dep_pending = new_status.get(bad_new_dep) is None
+                        if dep_pending and args.defer_failed and defer_counts.get(mod, 0) < args.max_deferrals:
+                            defer_counts[mod] = defer_counts.get(mod, 0) + 1
+                            next_deferred.append(row)
+                            b_stats["deferred"] += 1
+                            st_dep = "deferred_dep"
+                        else:
+                            new_status[mod] = "blocked"
+                            b_stats["blocked"] += 1
+                            st_dep = "blocked"
+                    rec["blocked_by"] = bad_new_dep
+                    _finalize(st_dep)
+                    return
+
+                # Step 2a: Probe unchanged or apply ruleset r_{i-1}.
+                d_unch = new_pool.check_detailed(mod, orig_text, timeout=args.timeout)
+                rec["lean_calls"] += d_unch["lean_calls"]
+                rec["kernel_wall_s"] += d_unch["kernel_wall_s"]
+                rec["heartbeats"] += d_unch["heartbeats"]
+
+                dst_mig = mig_src / rel
+                dst_mig.parent.mkdir(parents=True, exist_ok=True)
+                emit_new = not getattr(args, "skip_new_leaf_oleans", False) or row.get("in_degree", 1) > 0
+
+                def _succeed(text: str, status_str: str, hist_kind: str, extra=None):
+                    dst_mig.write_text(text, encoding="utf-8")
+                    emit_ok = _emit("new", mig_src) if emit_new else True
+                    with state_lock:
+                        # A missing new .olean would break dependents -> not "ok" (they get deferred/blocked).
+                        new_status[mod] = "ok" if emit_ok else "olean_emit_failed"
+                        b_stats[status_str] += 1
+                        if not emit_ok:
+                            b_stats["olean_emit_failed"] += 1
+                        passing_history.append({"module": mod, "path": rel, "kind": hist_kind,
+                                                "errors": [str(e) for e in d_unch["errors"][:10]]})
+                        if extra is not None:
+                            extra()
+                    _finalize(status_str if emit_ok else "olean_emit_failed")
+
+                if d_unch["ok"]:
+                    _succeed(orig_text, "unchanged_ok", "unchanged")
+                    return
+
+                rewritten, edits, _ = rule_engine.apply_ruleset(orig_text, current_ruleset, d_unch["errors"])
+                rec["rule_edits"] = edits
+                cur_text, cur_errs = orig_text, d_unch["errors"]
+                if edits and rewritten != orig_text:
+                    d_rules = new_pool.check_detailed(mod, rewritten, timeout=args.timeout)
+                    rec["lean_calls"] += d_rules["lean_calls"]
+                    rec["kernel_wall_s"] += d_rules["kernel_wall_s"]
+                    rec["heartbeats"] += d_rules["heartbeats"]
+                    if d_rules["ok"]:
+                        _succeed(rewritten, "fixed_by_rules", "rules")
+                        return
+                    cur_text, cur_errs = rewritten, d_rules["errors"]
+
+                # Step 2b: File is broken under r_{i-1} -> run Fixer LLM with bounded attempts.
+                with state_lock:
+                    needed_llm = True
+                rec["errors_before_llm"] = cur_errs[:10]
+                fixed_by_llm = False
+                fb = forbidden_counts(orig_text)
+                hb_orig = headers(orig_text)
+                # r_{i-1} may legitimately rename constants inside statements: accept either form per declaration
+                hb_ruled = headers(cur_text)
+                attempt_text = cur_text
+                attempt_errs = cur_errs
+                llm_failed = False
+                for attempt in range(1, args.max_llm_attempts + 1):
+                    msgs = _build_fixer_messages(mod, attempt_text, attempt_errs, args.from_v, args.to_v, attempt)
+                    try:
+                        resp = fixer_client.chat(msgs)
+                        if not isinstance(resp, dict) or not isinstance(resp.get("content"), str):
+                            raise ValueError(f"malformed LLM response: {type(resp).__name__}")
+                    except Exception as exc:  # network / HTTP / context-length failure: record and move on
+                        llm_failed = True
+                        rec.setdefault("llm_errors", []).append(f"{type(exc).__name__}: {exc}"[:500])
+                        with state_lock:
+                            b_stats["llm_errors"] += 1
+                        log_line("rule_gen_loop", f"[{b_tag}] fixer LLM failed on {mod}: {type(exc).__name__}: {exc}"[:300])
+                        break
+                    rec["llm_calls"] += 1
+                    rec["prompt_tokens"] += resp["prompt_tokens"]
+                    rec["completion_tokens"] += resp["completion_tokens"]
+                    rec["total_tokens"] += resp["total_tokens"]
+                    rec["cost_usd"] = round(rec["cost_usd"] + resp["cost_usd"], 8)
+
+                    cand = llm_api.extract_lean_code(resp["content"])
+                    fa = forbidden_counts(cand)
+                    if any(fa[w] > fb[w] for w in fb):
+                        attempt_errs = ["rejected: candidate introduced forbidden construct (sorry/admit/axiom/native_decide)"]
+                        continue
+                    ha = headers(cand)
+                    altered = [n for n in hb_orig if ha.get(n) not in (hb_orig[n], hb_ruled.get(n))]
+                    if altered:
+                        attempt_errs = ["rejected: declaration header altered (statements must be preserved): "
+                                        + ", ".join(altered[:5])]
+                        continue
+                    d_cand = new_pool.check_detailed(mod, cand, timeout=args.timeout)
+                    rec["lean_calls"] += d_cand["lean_calls"]
+                    rec["kernel_wall_s"] += d_cand["kernel_wall_s"]
+                    rec["heartbeats"] += d_cand["heartbeats"]
+                    if d_cand["ok"]:
+                        rec["llm_attempt_won"] = attempt
+                        fixed_by_llm = True
+                        _succeed(cand, "fixed_by_llm", "llm", extra=lambda: repairs_for_rulegen.append({
+                            "module": mod,
+                            "before": cur_text,           # text after r_{i-1} (what the LLM saw)
+                            "after": cand,
+                            "errors_before": cur_errs,
+                            "original": orig_text,        # pre-r_{i-1} text: A/B samples re-apply rulesets to this
+                            "errors_original": d_unch["errors"],
+                        }))
+                        return
+                    attempt_text = cand
+                    attempt_errs = d_cand["errors"]
+
+                rec["final_errors"] = attempt_errs[:5]
+                with state_lock:
+                    unresolved_for_rulegen.append({
+                        "module": mod, "errors": attempt_errs,
+                        "original": orig_text, "errors_original": d_unch["errors"],
+                    })
+                    if args.defer_failed and defer_counts.get(mod, 0) < args.max_deferrals:
+                        defer_counts[mod] = defer_counts.get(mod, 0) + 1
+                        next_deferred.append(row)
+                        b_stats["deferred"] += 1
+                        st_fail = "deferred"
+                    else:
+                        new_status[mod] = "error"
+                        b_stats["failed"] += 1
+                        st_fail = "llm_error" if llm_failed else "failed"
+                _finalize(st_fail)
+
+            # Group batch work_items by topological depth and execute each level concurrently.
+            by_depth: dict[int, list[dict]] = defaultdict(list)
+            for row in work_items:
+                by_depth[int(row.get("depth", 0))].append(row)
+
+            n_jobs = max(1, getattr(args, "jobs", 1))
+            try:
+                with cf.ThreadPoolExecutor(max_workers=n_jobs) as ex:
+                    for depth_key in sorted(by_depth):
+                        level_rows = by_depth[depth_key]
+                        if n_jobs == 1 or len(level_rows) == 1:
+                            for row in level_rows:
+                                _process_one(row)
+                        else:
+                            list(ex.map(_process_one, level_rows))
+            finally:
+                tracker.finish()
+                if batch_stage_dir is not None and not getattr(args, "keep_staged_src", False):
+                    shutil.rmtree(batch_stage_dir, ignore_errors=True)
+
+            batch_logs.sort(key=lambda r: (r.get("topo_rank", 0), r["module"]))
+
+            # Write batch Step 2 logs.
+            with (b_out / "step2_logs.jsonl").open("w", encoding="utf-8") as lfh:
+                for r in batch_logs:
+                    lfh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+            deferred_queue = next_deferred
+
+            # Step 3: Build ruleset r_i using rule_gen LLM ONLY if r_{i-1} failed on >=1 file in b_i.
+            step3_info = {"ruleset_updated": False, "ruleset_id": f"r_{current_ruleset_idx:03d}"}
+            if needed_llm and (repairs_for_rulegen or unresolved_for_rulegen):
+                log_line("rule_gen_loop", f"[{b_tag}] Step 3: synthesizing r_{current_ruleset_idx + 1:03d} "
+                         f"(repairs={len(repairs_for_rulegen)}, unresolved={len(unresolved_for_rulegen)})")
+                prev_sum = rule_engine.ruleset_summary(current_ruleset)
+                rg_msgs = _build_rulegen_messages(
+                    args.from_v, args.to_v, b_idx, prev_sum, repairs_for_rulegen, unresolved_for_rulegen,
+                )
+                proposal = None
+                try:
+                    rg_resp = rulegen_client.chat(rg_msgs)
+                    b_stats["llm_calls"] += 1
+                    b_stats["prompt_tokens"] += rg_resp["prompt_tokens"]
+                    b_stats["completion_tokens"] += rg_resp["completion_tokens"]
+                    b_stats["total_tokens"] += rg_resp["total_tokens"]
+                    b_stats["cost_usd"] = round(b_stats["cost_usd"] + rg_resp["cost_usd"], 8)
+                    proposal = llm_api.extract_json_payload(rg_resp["content"])
+                except Exception as exc:  # LLM failure or unparseable JSON: skip synthesis for this batch
+                    step3_info["error"] = f"rule_gen: {type(exc).__name__}: {exc}"[:500]
+                    log_line("rule_gen_loop", f"[{b_tag}] rule synthesis skipped: {step3_info['error']}")
+
+                if proposal is not None:
+                    cand_ruleset_idx = current_ruleset_idx + 1
+                    cand_ruleset_dir = rulesets_dir / f"r_{cand_ruleset_idx:03d}"
+
+                    # Sample up to N previously passing files (incl. LLM-fixed ones) for A/B regression testing.
+                    reg_entries = rng.sample(
+                        passing_history, min(len(passing_history), args.regression_sample_size),
+                    ) if passing_history else []
+                    reg_sample = [r for r in map(_load_regression_sample, reg_entries) if r is not None]
+                    # Failing samples use the ORIGINAL (pre-r_{i-1}) text: ab_filter_rules applies each
+                    # candidate ruleset to it exactly as a real run would. Unresolved files are judged by
+                    # error-count reduction.
+                    fail_samples = [
+                        {"module": rp["module"], "source": rp["original"], "errors": rp["errors_original"]}
+                        for rp in repairs_for_rulegen
+                    ] + [
+                        {"module": u["module"], "source": u["original"], "errors": u["errors_original"]}
+                        for u in unresolved_for_rulegen[:args.regression_sample_size]
+                    ]
+
+                    def _ab_verify(mod, text):
+                        d = new_pool.check_detailed(mod, text, timeout=args.timeout)
+                        b_stats["lean_calls"] += d["lean_calls"]
+                        b_stats["kernel_wall_s"] = round(b_stats["kernel_wall_s"] + d["kernel_wall_s"], 3)
+                        b_stats["heartbeats"] += d["heartbeats"]
+                        return d["ok"], d["errors"]
+
+                    try:
+                        ab = rule_engine.ab_filter_rules(
+                            current_ruleset, cand_ruleset_dir, proposal,
+                            verify_fn=_ab_verify, failing_samples=fail_samples, regression_samples=reg_sample,
+                        )
+                    except Exception as exc:
+                        ab = None
+                        step3_info["error"] = f"ab_filter: {type(exc).__name__}: {exc}"[:500]
+                        log_line("rule_gen_loop", f"[{b_tag}] A/B gate failed: {step3_info['error']}")
+                        shutil.rmtree(cand_ruleset_dir, ignore_errors=True)
+                    if ab is not None:
+                        (b_out / "promotion_report.json").write_text(json.dumps(ab, indent=2) + "\n", encoding="utf-8")
+                        n_added = sum(ab["added"].values())
+                        if n_added > 0:
+                            current_ruleset = cand_ruleset_dir
+                            current_ruleset_idx = cand_ruleset_idx
+                            step3_info = {
+                                "ruleset_updated": True,
+                                "ruleset_id": f"r_{current_ruleset_idx:03d}",
+                                "added": ab["added"],
+                                "rejected": len(ab["rejected"]),
+                                "regression_tested": len(reg_sample),
+                                "greedy_fallback": ab.get("greedy_fallback", False),
+                            }
+                            log_line("rule_gen_loop", f"[{b_tag}] promoted {step3_info['ruleset_id']} "
+                                     f"(added={ab['added']}, rejected={len(ab['rejected'])})")
+                        else:
+                            shutil.rmtree(cand_ruleset_dir, ignore_errors=True)
+                            step3_info["rejected"] = len(ab["rejected"])
+                            log_line("rule_gen_loop", f"[{b_tag}] no new rules survived A/B gate; keeping r_{current_ruleset_idx:03d}")
+                        if ab.get("prev_ruleset_breaks_passing"):
+                            step3_info["prev_ruleset_breaks_passing"] = ab["prev_ruleset_breaks_passing"]
+            else:
+                log_line("rule_gen_loop", f"[{b_tag}] r_{current_ruleset_idx:03d} handled all eligible files; skipping rule synthesis")
+
+            # Package <50MB topo-level release tarballs (ruleset + logs + migrated sources + .oleans).
+            rel_txt_set = {r["path"] for r in batch_logs if new_status.get(r["module"]) == "ok"}
+            extra_files = [
+                (p, f"ruleset/{p.name}")
+                for p in sorted(current_ruleset.iterdir()) if p.is_file()
+            ] + [(b_out / "step2_logs.jsonl", f"logs/{b_tag}_step2_logs.jsonl")]
+            rel_out = releases_dir / f"{b_tag}_r_{current_ruleset_idx:03d}"
+            rel_manifest = pack_topo_tarballs.pack_release(
+                args.step0_dir / "graph.jsonl", mig_src, rel_out,
+                build_dir=build_new, only_paths=rel_txt_set,
+                max_bytes=args.max_tarball_bytes, materialize_levels=True,
+                extra_files=extra_files,
+            )
+
+            b_stats["step3"] = step3_info
+            b_stats["release_dir"] = str(rel_out)
+            b_stats["release_tarballs"] = {
+                "src": rel_manifest["total_src_tarballs"],
+                "olean": rel_manifest["total_olean_tarballs"],
+                "all_under_limit": rel_manifest["all_under_limit"],
+                "oversized_skipped": len(rel_manifest.get("oversized_skipped", [])),
+            }
+            (b_out / "batch_summary.json").write_text(json.dumps(b_stats, indent=2) + "\n", encoding="utf-8")
+            all_batch_summaries.append(b_stats)
+            _save_state(b_idx)
+    finally:
+        if own_pools:
+            old_pool.close()
+            new_pool.close()
+        if own_sqsh and sqsh_archive is not None:
+            sqsh_archive.close()
+
+    run_summary = {
+        "from": args.from_v,
+        "to": args.to_v,
+        "init_rules": args.init_rules,
+        "final_ruleset": f"r_{current_ruleset_idx:03d}",
+        "batches_completed": len(all_batch_summaries),
+        "drain_batches": sum(1 for b in all_batch_summaries if b.get("drain_pass")),
+        "resumed_after_batch": completed,
+        "final_status_counts": dict(sorted(_count_values(new_status).items())),
+        "wall_seconds": round(time.monotonic() - t_loop, 3),
+        "batches": all_batch_summaries,
+    }
+    (out_dir / "run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n", encoding="utf-8")
+    return run_summary
+
+
+def _count_values(d: dict) -> dict:
+    out: dict = defaultdict(int)
+    for v in d.values():
+        out[v] += 1
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--step0-dir", type=Path, required=True, help="Output directory from fp_step0_graph.py")
+    ap.add_argument("--src", type=Path, required=True, help="Original v4.33.1 Formalpedia tree or .sqsh archive")
+    ap.add_argument("--sqsh-prefix", default="", help="Subdirectory prefix inside .sqsh archive (e.g. envs/0df444a)")
+    ap.add_argument("--keep-staged-src", action="store_true", help="Keep per-batch staged .lean files when reading .sqsh")
+    ap.add_argument("--old-ws", type=Path, required=True, help="Lake workspace for source version (v4.33.1)")
+    ap.add_argument("--new-ws", type=Path, required=True, help="Lake workspace for target version (v4.34.0)")
+    ap.add_argument("--out", type=Path, required=True, help="Output directory for rulesets, logs, and releases")
+    ap.add_argument("--from", dest="from_v", default="v4.33.1")
+    ap.add_argument("--to", dest="to_v", default="v4.34.0")
+    ap.add_argument("--secrets", type=Path, default=REPO / "secrets.json")
+    ap.add_argument("--fixer-profile", default="fixer")
+    ap.add_argument("--rulegen-profile", default="rule_gen")
+    ap.add_argument("--init-rules", choices=("empty", "auto", "full"), default="empty")
+    ap.add_argument("--batch-base-size", type=int, default=100)
+    ap.add_argument("--max-batch-size", type=int)
+    ap.add_argument("--max-batches", type=int)
+    ap.add_argument("--max-llm-attempts", type=int, default=3)
+    ap.add_argument("--defer-failed", action=argparse.BooleanOptionalAction, default=True)
+    ap.add_argument("--max-deferrals", type=int, default=2)
+    ap.add_argument("--regression-sample-size", type=int, default=50)
+    ap.add_argument("-j", "--jobs", type=int, default=8, help="Parallel workers per topological depth level")
+    ap.add_argument("--persistent-workers", type=int, default=8)
+    ap.add_argument("--emit-all-old-oleans", action="store_true",
+                    help="Also emit v4.33.1 .olean files for leaf modules (in_degree == 0)")
+    ap.add_argument("--skip-new-leaf-oleans", action="store_true",
+                    help="Skip v4.34.0 .olean emission for leaf modules (in_degree == 0) when not tarring all .oleans")
+    ap.add_argument("--timeout", type=int, default=600)
+    ap.add_argument("--max-tarball-bytes", type=int, default=pack_topo_tarballs.DEFAULT_MAX_BYTES)
+    ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--resume", action="store_true",
+                    help="Continue after the last completed batch recorded in OUT/loop_state.json "
+                         "instead of re-initializing r_000")
+    args = ap.parse_args()
+    summary = run_loop(args)
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()

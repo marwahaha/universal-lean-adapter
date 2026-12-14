@@ -14,12 +14,35 @@ def load(rules_dir):
         return dict(l.rstrip("\n").split("\t", 1) for l in f if "\t" in l)
 
 
+HEADER_IMPORT = re.compile(r"\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?(\S+)")
+
+
+def header(text):
+    """(index of the header's last line -- `module`, `prelude` or an import -- or -1, imported modules,
+    whether the file is a `module`). The header ends at the first other command; comments are skipped."""
+    from apply_rules import mask_noncode
+    last, mods, module = -1, set(), False
+    for k, l in enumerate(mask_noncode(text).split("\n")):
+        s = l.strip()
+        if not s:
+            continue
+        if s == "module" or s == "prelude":
+            module = module or s == "module"
+            last = k
+            continue
+        m = HEADER_IMPORT.match(l)
+        if not m:
+            break
+        mods.add(m.group(1)); last = k
+    return last, mods, module
+
+
 def add(text, errs, idx):
     if not idx:
         return text, []
     opened = [n for l in re.findall(r"^\s*open (?:scoped )?([^\n]+)", text, re.M)
               for n in l.split() if n[:1].isupper()]
-    have = set(re.findall(r"^import (\S+)", text, re.M))
+    i, have, module = header(text)
     need = []
     for e in errs:
         for x in UNK.findall(e if isinstance(e, str) else str(e.get("msg", ""))):
@@ -30,8 +53,8 @@ def add(text, errs, idx):
     if not need:
         return text, []
     lines = text.split("\n")
-    i = max((k for k, l in enumerate(lines) if l.startswith("import ")), default=-1)
-    lines[i + 1:i + 1] = [f"import {m}" for m in need]
+    pub = "public " if module else ""   # a module's statements may only use public imports
+    lines[i + 1:i + 1] = [f"{pub}import {m}" for m in need]
     return "\n".join(lines), need
 
 
@@ -584,7 +607,7 @@ def shim_nhds_compact(text, errs):
         return text, []
     for k in calls:
         lines[k] = NHDS_CALL.sub("exists_subset_nhds_of_isCompact'_v433", lines[k])
-    i = max((k for k, l in enumerate(lines) if l.startswith("import ")), default=-1)
+    i = header(text)[0]
     lines[i + 1:i + 1] = NHDS_SHIM.split("\n")
     return "\n".join(lines), [c + 1 for c in calls]
 
@@ -849,7 +872,7 @@ def open_complex_order(text, errs):
     if "open scoped ComplexOrder" in text or not _errlines(errs, r"failed to synthesize instance of type class\s+\S*Order\S* ℂ\b"):
         return text, []
     lines = text.split("\n")
-    i = max((k for k, l in enumerate(lines) if l.startswith("import ")), default=-1)
+    i = header(text)[0]
     lines.insert(i + 1, "open scoped ComplexOrder")
     return "\n".join(lines), [i + 2]
 

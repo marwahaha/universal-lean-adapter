@@ -2,3 +2,7 @@ __pycache__/
 .lake/
 *.olean
 logs/
+secrets.json
+out/
+releases/
+slurm_out/

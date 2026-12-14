@@ -20,28 +20,103 @@ IDENT = re.compile(rf"(?:(?:{ID_START}){ID_CHAR}*|«[^»]*»)(?:\.(?:(?:{ID_STAR
 OPEN = re.compile(r"^\s*(?:(?:private|public|protected|noncomputable)\s+)*(open|namespace)\s+(?:scoped\s+)?([^\n]*)", re.M)
 IMPORT = re.compile(r"^(\s*(?:public\s+)?(?:meta\s+)?import\s+(?:all\s+)?)(\S+)", re.M)
 
+_CHAR = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\}|.)|[^\\'\n])'")
+_RAW = re.compile(r'r(#*)"')
+_ISTR = re.compile(r'[sfm]!"')
+_IDC = re.compile(ID_CHAR)
+
 def code_spans(src):
-    """Yield (start, end) of regions that are code (not comments/strings)."""
-    i, n, start = 0, len(src), 0
+    """Yield (start, end) of regions that are code (not comments/strings).
+
+    Handles nested `/- -/`, `--`, string escapes, char literals (`'"'`, `'\\''`, `'\\x41'`; a `'`
+    right after an identifier character is part of the identifier, e.g. `h'`), raw strings
+    `r"…"` / `r#"…"#`, and interpolated strings `s!"…{e}…"` (also `f!`, `m!`), whose `{e}` parts
+    are yielded as code."""
+    spans = []
+    _scan_code(src, 0, spans, False)
+    for s, e in spans:
+        yield s, max(s, e)
+
+def _scan_code(src, i, spans, nested):
+    """Append code spans from i on; inside an interpolation (nested) stop after the closing `}`."""
+    n, start, depth = len(src), i, 0
     while i < n:
         c = src[i]
         if src.startswith("--", i):
-            yield start, i; j = src.find("\n", i); i = n if j < 0 else j; start = i
+            spans.append((start, i)); j = src.find("\n", i); i = n if j < 0 else j; start = i
         elif src.startswith("/-", i):
-            yield start, i; depth, i = 1, i + 2
-            while i < n and depth:
-                if src.startswith("/-", i): depth += 1; i += 2
-                elif src.startswith("-/", i): depth -= 1; i += 2
+            spans.append((start, i)); d, i = 1, i + 2
+            while i < n and d:
+                if src.startswith("/-", i): d += 1; i += 2
+                elif src.startswith("-/", i): d -= 1; i += 2
                 else: i += 1
             start = i
         elif c == '"':
-            yield start, i; i += 1
-            while i < n and src[i] != '"':
-                i += 2 if src[i] == "\\" else 1
-            i += 1; start = i
+            spans.append((start, i)); i = _scan_str(src, i + 1, spans, False); start = i
+        elif c in "'rsfm" and not (i and _IDC.match(src[i - 1])) and \
+                (m := (_CHAR if c == "'" else _RAW if c == "r" else _ISTR).match(src, i)):
+            spans.append((start, i))
+            if c == "'":
+                i = m.end()
+            elif c == "r":
+                close = '"' + m.group(1); j = src.find(close, m.end()); i = n if j < 0 else j + len(close)
+            else:
+                i = _scan_str(src, m.end(), spans, True)
+            start = i
+        elif nested and c == "{":
+            depth += 1; i += 1
+        elif nested and c == "}":
+            if not depth:
+                spans.append((start, i)); return i + 1
+            depth -= 1; i += 1
         else:
             i += 1
-    yield start, n
+    spans.append((start, n))
+    return n
+
+def _scan_str(src, i, spans, interp):
+    """End offset (after the closing quote) of a string body starting at i."""
+    n = len(src)
+    while i < n and src[i] != '"':
+        if src[i] == "\\": i += 2
+        elif interp and src[i] == "{": i = _scan_code(src, i + 1, spans, True)
+        else: i += 1
+    return min(i + 1, n)
+
+def mask_noncode(src):
+    """src with comments and string literals blanked to spaces (newlines kept): offsets are unchanged."""
+    out, last = [], 0
+    for s, e in code_spans(src):
+        out.append(re.sub(r"[^\n]", " ", src[last:s])); out.append(src[s:e]); last = max(last, e)
+    out.append(re.sub(r"[^\n]", " ", src[last:]))
+    return "".join(out)
+
+def in_code(src):
+    """pos -> whether pos lies in code (not in a comment or string literal)."""
+    import bisect
+    spans = [(s, e) for s, e in code_spans(src) if s < e]
+    starts = [s for s, _ in spans]
+    def f(pos):
+        k = bisect.bisect_right(starts, pos) - 1
+        return k >= 0 and pos < spans[k][1]
+    return f
+
+def write_atomic(path, text):
+    """Write text to path via a temporary file in the same directory and os.replace: readers (and a
+    resumed run after a crash) see either the old or the new contents, never a truncated file."""
+    import tempfile
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix="." + os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", newline="") as f:
+            f.write(text)
+        try: os.chmod(tmp, os.stat(path).st_mode & 0o7777)
+        except OSError: os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        try: os.remove(tmp)
+        except OSError: pass
+        raise
 
 
 def rule_versions(rules_dir):
@@ -85,7 +160,9 @@ class Rules:
                 continue
             same_ns = old[:-1] == new[:-1]
             if k == len(parts):                      # suffix of old: needs `open`/`namespace`
-                if ".".join(old[:-k]) in opened:
+                ns = ".".join(old[:-k])
+                # like apply_args: the short name may mean a constant of another opened namespace
+                if ns in opened and not any(f"{o}.{tok}" in self.new_names for o in opened if o != ns):
                     cands.add(".".join(parts[:-1] + [new[-1]]) if same_ns else ".".join(new))
         if len(cands) == 1:
             return cands.pop(), None
@@ -268,15 +345,30 @@ OUT_IDX = re.compile(r"(\.out[ \t]+)" + _OUT_ARG + r"([ \t]+)" + _OUT_ARG)
 def _out_shift(a):
     return a.strip("()").split("-")[0].strip() if a.startswith("(") else str(int(a) + 1)
 
+# The version-shifting passes below (shift_tfae, permute_mk_out) are not idempotent by nature:
+# `h.out 0 2` -> `h.out 1 3` -> `h.out 2 4`, and swapping two pattern fields twice undoes the swap.
+# apply_rules.py edits files in place, so running it twice must not shift twice. Rather than add a
+# marker to the source, each pass only fires when the text itself shows the source-version form:
+#   shift_tfae      - only if some `.out` index in code is `0` or `(n - 1)` (impossible/unidiomatic
+#                     once indices are 1-based); a migrated file never contains either, so a
+#                     second run is a no-op. (A 0-based file whose indices are all >= 1 is left
+#                     for the compiler/model loop instead of being guessed at.)
+#   permute_mk_out  - skipped when the field names already read as the target order
+#                     (`⟨h, hh, k, hk, _⟩`: proof `h<x>` right after its element `x`); fully
+#                     unconventional names (`⟨a, b, c, d, _⟩`) cannot be told apart and are swapped.
+# All the 4.34 passes only touch code, never comments or string literals.
+
 def shift_tfae(src, edits):
     """List.TFAE.out became 1-based in 4.34: `h.out 0 2` -> `h.out 1 3`."""
+    ms = [m for s, e in code_spans(src) for m in OUT_IDX.finditer(src, s, e)]
+    if not any(a == "0" or a.startswith("(") for m in ms for a in (m.group(2), m.group(4))):
+        return src
     out, last = [], 0
-    for s, e in code_spans(src):
-        for m in OUT_IDX.finditer(src, s, e):
-            out.append(src[last:m.start()])
-            out.append(f"{m.group(1)}{_out_shift(m.group(2))}{m.group(3)}{_out_shift(m.group(4))}")
-            last = m.end()
-            edits.append({"kind": "tfae_out_1based", "offset": m.start()})
+    for m in ms:
+        out.append(src[last:m.start()])
+        out.append(f"{m.group(1)}{_out_shift(m.group(2))}{m.group(3)}{_out_shift(m.group(4))}")
+        last = m.end()
+        edits.append({"kind": "tfae_out_1based", "offset": m.start()})
     out.append(src[last:])
     return "".join(out)
 
@@ -287,33 +379,64 @@ MKOUT_RC = re.compile(r"(rcases\s+(?:\(\s*)?(?:DoubleCoset\.)?mk_out_eq_mul\b[^\
 def permute_mk_out(src, edits):
     """4.34 `DoubleCoset.mk_out_eq_mul` is `∃ h ∈ H, ∃ k ∈ K, _`: `⟨h, k, hh, hk, e⟩` -> `⟨h, hh, k, hk, e⟩`."""
     def sw(m):
-        edits.append({"kind": "mk_out_eq_mul_pattern", "offset": m.start()})
         a, b = m.group(2), m.group(3)
+        if not code(m.start()):
+            return m.group(0)
+        first = re.search(r"([\w'.]+)\s*,$", m.group(1)).group(1)
+        fourth = re.match(r",\s*([\w'.]+)", m.group(4)).group(1)
+        new_form = a.strip() == "h" + first or fourth == "h" + b.strip()   # ⟨h, hh, k, hk, _⟩
+        old_form = b.strip() == "h" + first or fourth == "h" + a.strip()   # ⟨h, k, hh, hk, _⟩
+        if new_form and not old_form:
+            return m.group(0)
+        edits.append({"kind": "mk_out_eq_mul_pattern", "offset": m.start()})
         return m.group(1) + a[:len(a) - len(a.lstrip())] + b.strip() + a[len(a.rstrip()):] + "," + \
             b[:len(b) - len(b.lstrip())] + a.strip() + b[len(b.rstrip()):] + m.group(4)
-    return MKOUT_RC.sub(sw, MKOUT.sub(sw, src))
+    for pat in (MKOUT, MKOUT_RC):
+        code = in_code(src)
+        src = pat.sub(sw, src)
+    return src
+
+OPEN_IN = re.compile(r"\sin\b")
+ATTR_LINE = re.compile(r"\s*@\[")
 
 def scoped_opens(src):
-    """pos -> namespaces open at pos, tracking `section`/`namespace` ... `end` scopes."""
+    """pos -> namespaces open at pos, tracking `section`/`namespace` ... `end` scopes.
+
+    Comments and strings are ignored. `open X in` applies only to the command that follows it: up
+    to the next line starting in column 0 after that command's first line (attribute lines and
+    further `open … in` lines in between belong to the same command)."""
     import bisect
-    stack, pts, off = [set()], [], 0
-    for line in src.split("\n"):
+    stack, pts, off, temp = [set()], [], 0, []   # temp: [namespaces, started] per `open … in`
+    for line in mask_noncode(src).split("\n"):
         t = line.strip()
-        m = re.match(r"(?:(?:public|private|noncomputable)\s+)*(section|namespace|end|open)\b\s*(.*)", t)
-        if m:
-            kw, rest = m.groups()
-            if kw in ("section", "namespace"):
-                fr = set()
-                if kw == "namespace" and rest:
-                    ps = rest.split()[0].split(".")
-                    fr.update(".".join(ps[:i]) for i in range(1, len(ps) + 1))
-                stack.append(fr)
-            elif kw == "end":
-                if len(stack) > 1: stack.pop()
-            else:
-                rest = re.split(r"\s(?:in|hiding|renaming)\b|\(|--", " " + rest)[0]
-                stack[-1].update(rest.split())
-            pts.append((off, frozenset().union(*stack)))
+        if t:
+            m = re.match(r"(?:(?:public|private|noncomputable)\s+)*(section|namespace|end|open)\b\s*(.*)", t)
+            open_in = bool(m and m.group(1) == "open" and OPEN_IN.search(" " + m.group(2)))
+            if line[0] not in " \t":
+                temp = [x for x in temp if not x[1]]
+            if not open_in and not ATTR_LINE.match(line):
+                for x in temp: x[1] = True
+            if m:
+                kw, rest = m.groups()
+                if kw in ("section", "namespace"):
+                    fr = set()
+                    if kw == "namespace" and rest:
+                        ps = rest.split()[0].split(".")
+                        fr.update(".".join(ps[:i]) for i in range(1, len(ps) + 1))
+                    stack.append(fr)
+                elif kw == "end":
+                    if len(stack) > 1: stack.pop()
+                else:
+                    rest = re.sub(r"^scoped\s+", "", rest)
+                    names = set(re.split(r"\s(?:in|hiding|renaming)\b|\(|--", " " + rest)[0].split())
+                    if open_in:
+                        after = OPEN_IN.split(" " + rest, 1)[1].strip()   # same-line command?
+                        temp.append([names, bool(after) and not ATTR_LINE.match(after)])
+                    else:
+                        stack[-1].update(names)
+            cur = frozenset().union(*stack, *(x[0] for x in temp))
+            if not pts or pts[-1][1] != cur:
+                pts.append((off, cur))
         off += len(line) + 1
     offs = [o for o, _ in pts]
     return lambda pos: pts[bisect.bisect_right(offs, pos) - 1][1] if offs and offs[0] <= pos else frozenset()
@@ -358,10 +481,10 @@ CZ_NAME = re.compile(r"(?<![\w.'])MvPolynomial\.coeff_zero(?![\w'.])")
 def coeff_zero_pointwise(src, edits):
     """4.34 `MvPolynomial.coeff_zero : coeff 0 = 0` is a Finsupp equality (4.33: `coeff m 0 = 0`):
     `coeff_zero m` -> `DFunLike.congr_fun coeff_zero m`; in rw/simp-only lists add `Finsupp.zero_apply` after it."""
-    out, last = [], 0
+    out, last, code = [], 0, in_code(src)
     for m in CZ_NAME.finditer(src):
         i, j = m.start(), m.end()
-        if src[max(0, i - 19):i] == "DFunLike.congr_fun ":
+        if not code(i) or re.search(r"DFunLike\.congr_fun\s*\(?$", src[max(0, i - 21):i]):
             continue
         head = src[max(0, i - 300):i]
         k = head.rfind("[")
@@ -384,7 +507,10 @@ DDX_RING = re.compile(r"d⁄dX[ \t]+(?!\(\s*R\s*:=)([^\W\d][\w'₀-₉]*_\[[^\]]
 
 def ddx_ring_named(src, edits):
     """4.34 `PowerSeries.derivative` (notation `d⁄dX`) takes the ring implicitly: `d⁄dX R` -> `(PowerSeries.derivative (R := R))`."""
+    code = in_code(src)
     def sub(m):
+        if not code(m.start()):
+            return m.group(0)
         edits.append({"kind": "ddx_ring_named", "offset": m.start()})
         return f"(PowerSeries.derivative (R := {m.group(1)}))"
     return DDX_RING.sub(sub, src)
@@ -395,8 +521,9 @@ DOT_NATCAST = re.compile(r"(?<![\w.'])([A-Za-z_][\w']*)\.apply_natCast_le_one\b"
 
 def dot_natcast(src, edits):
     """4.34 IsNonarchimedean.apply_natCast_le_one takes (f 0 ≤ f 1) (f 1 = 1) before the hypothesis."""
+    code = in_code(src)
     def sub(m):
-        if m.group(1) == "IsNonarchimedean":
+        if m.group(1) == "IsNonarchimedean" or not code(m.start()):
             return m.group(0)
         edits.append({"kind": "dot_natcast", "offset": m.start()})
         return f"(IsNonarchimedean.apply_natCast_le_one (by simp) (by simp) {m.group(1)})"
@@ -409,7 +536,9 @@ NAMED_F = re.compile(r"\s*\(\s*f\s*:=")
 
 def pmap_drop_proof(src, edits):
     """4.34 `ProbabilityMeasure.map ν f` takes no measurability proof: drop `….aemeasurable` after a named `(f := g)`."""
+    code = in_code(src)   # edits happen after m.start(), so earlier offsets stay valid
     for m in reversed(list(PMAP.finditer(src))):
+        if not code(m.start()): continue
         i, named, spans = m.end(), False, []
         for _ in range(3):
             if (t := NAMED_F.match(src, i)):
@@ -439,7 +568,7 @@ def apply(src, rules):
             return m.group(1) + rules.modules[mod]
         return m.group(0)
     src = IMPORT.sub(fix_imports, src)
-    opened = opened_namespaces(src)
+    opened = opened_namespaces(src)   # apply_args and the main pass use the position-aware scoped_opens
     local = set(re.findall(r"^\s*(?:@\[[^\]]*\]\s*)?(?:private |protected |noncomputable )*(?:theorem|lemma|def|abbrev|instance)\s+(?:_root_\.)?(?:[\w']+\.)*([\w']+)", src, re.M))
     src = apply_args(src, rules, opened, edits)
     for _ in range(2):   # nested calls of head-renaming rules (e.g. coeff inside coeff)
@@ -451,10 +580,12 @@ def apply(src, rules):
     if rules.tfae_shift: src = pmap_drop_proof(src, edits)
     if rules.tfae_shift: src = coeff_zero_pointwise(src, edits)
     if rules.tfae_shift: src = ddx_ring_named(src, edits)
+    at = scoped_opens(src)
     out, last = [], 0
     for s, e in code_spans(src):
         for m in IDENT.finditer(src, s, e):
             tok = m.group(0)
+            opened = at(m.start())
             if "." not in tok and tok in local: continue
             new, amb = rules.rewrite_ident(tok, opened)
             if (not new or new == tok) and not amb and tok.count(".") >= 1 and tok.rsplit(".", 1)[1] in PROOF_SUFFIX:
@@ -494,7 +625,7 @@ def main():
         if a.out_dir:
             os.makedirs(a.out_dir, exist_ok=True)
         if new != src or a.out_dir:
-            open(dst, "w").write(new)
+            write_atomic(dst, new)
         print(json.dumps({"file": f, "out": dst, "edits": edits, "ambiguous": amb}))
 
 if __name__ == "__main__":

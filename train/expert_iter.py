@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 
 from data import file_key, module_path, rules_rewriter
+from _external import require  # reward / prepare_round7 come from $LEAN_MIGRATE_ROOT/train
+require("reward")
 from reward import QueueVerifier, lean_source, migration_verifier, publish
 from windows import FROM_VERSION, TO_VERSION, diagnostic_windows, diagnostics, stitch, window_prompt
 
@@ -78,12 +80,12 @@ def freeze(root, run, shards, s2=None):
     passed = set()
     for directory in grace:
         status = {r["module"]: r["status"] for r in read_rows(directory / "build.jsonl")}
-        passed.update(m for m, s in status.items() if s in PASS or s.startswith("fixed_by_"))
+        passed.update(file_key(m) for m, s in status.items() if s in PASS or s.startswith("fixed_by_"))
     todo = {r["module"]: r for d in [old, *grace] for r in read_rows(d / "todo.jsonl")
-            if r["module"] not in excluded | passed}
+            if file_key(r["module"]) not in excluded | passed}
     if s2:
         for row in read_rows(s2):
-            if row["module"] not in excluded:
+            if file_key(row["module"]) not in excluded:
                 if not row.get("after") or not row.get("errors"):
                     raise ValueError(f"Missing current s2 rules text or diagnostics: {row['module']}")
                 todo[row["module"]] = {**row, "current_s2": True}
@@ -254,11 +256,13 @@ def verify(root, run):
                 for path in sorted(run.glob("candidates-*.json")):
                     row = json.loads(path.read_text())
                     module = row["module"]
-                    if module in excluded:
+                    if file_key(module) in excluded:
                         raise ValueError(f"Eval leak: {module}")
+                    base = gates.forbidden_counts(row["source"])
                     for after in row["candidates"]:
                         key = (module, after)
-                        if after == row["source"] or key in seen or any(gates.forbidden_counts(after).values()):
+                        if after == row["source"] or key in seen or \
+                                any(n > base.get(w, 0) for w, n in gates.forbidden_counts(after).items()):
                             continue
                         verdict = throttled(verifier, run.parent / "verifier.lock", row["before"], after, module)
                         if accepted(verdict):

@@ -26,6 +26,7 @@ function percentage(value) {
 
 const tierLabels = { "1k": "Small", "10k": "Medium", "100k": "Large", full: "Full" };
 const count = value => value.toLocaleString("en-US");
+const safeUrl = url => typeof url === "string" && url.startsWith("https://");
 const practiceSource = "v4.33.1";
 let compileCounts = {};
 
@@ -57,7 +58,8 @@ function renderProgress(progress) {
   evalProgress.hidden = [tier, version, stage, done, total, updated_at].some(value => value == null);
   if (evalProgress.hidden) return;
   const tierName = tierLabels[tier.replace(/-dev$/, "")] ?? tier;
-  const updated = new Date(updated_at).toISOString().slice(0, 16).replace("T", " ");
+  const date = new Date(updated_at);
+  const updated = Number.isNaN(date.getTime()) ? "unknown" : date.toISOString().slice(0, 16).replace("T", " ");
   const progressAmount = total > 0 ? `${Math.round(100 * done / total)}% complete` : "waiting to start";
   const check = stage.includes(version) ? stage : `${stage} on Lean ${version}`;
   evalProgress.textContent = `Practice check: ${progressAmount} · ${tierName}, ${check} · Updated ${updated} UTC`;
@@ -96,7 +98,7 @@ function renderRuleset({ name, description, uses_model, results: { scores, compu
   }
   row.append(resultCell("Compute", String(compute ?? "TBD"), compute === null));
   const reportCell = resultCell("Report");
-  if (report?.startsWith("https://")) {
+  if (safeUrl(report)) {
     const link = element("a", "View");
     link.href = report;
     link.setAttribute("aria-label", `View report for ${name}`);
@@ -121,8 +123,8 @@ function renderUpgrade({ id, from, to, rules, rulesets, tiers, model }, tier) {
   const fileCount = sample ? Object.values(sample).reduce((sum, value) => sum + value, 0) : files;
   const size = fileCount === null ? "file count TBD" : `${count(fileCount)} ${sample ? "practice files" : "files"}`;
   tierLabel.textContent = `${tierLabels[tier]} · ${size}`;
-  tierManifest.hidden = !manifest;
-  if (manifest) {
+  tierManifest.hidden = !safeUrl(manifest);
+  if (safeUrl(manifest)) {
     tierManifest.href = manifest;
   } else {
     tierManifest.removeAttribute("href");
@@ -140,7 +142,11 @@ function renderUpgrade({ id, from, to, rules, rulesets, tiers, model }, tier) {
   contestRules.replaceChildren(...rules.map(rule => element("li", rule)));
   upgradeModel.hidden = !model;
   if (model) {
-    modelLink.href = model.url;
+    if (safeUrl(model.url)) {
+      modelLink.href = model.url;
+    } else {
+      modelLink.removeAttribute("href");
+    }
     modelLink.textContent = model.name;
     modelStatus.textContent = model.status;
   }
@@ -186,6 +192,7 @@ async function loadLeaderboard() {
     results.hidden = false;
     contestRules.closest("section").hidden = false;
     statusMessage.textContent = "";
+    // progressSource may point at a non-main data branch on purpose (a deployment choice; see leaderboard.json).
     if (progressSource) void refreshProgress(progressSource, renderSelection);
   } catch {
     const data = element("a", "results data");

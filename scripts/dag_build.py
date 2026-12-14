@@ -38,12 +38,15 @@ def imports(path):
             deps.append(m.group(1))
     return [d for d in deps if d.startswith(CORPUS_PREFIXES)]
 
+FILE_NR = "/proc/sys/fs/file-nr"
+
 def files_used():
+    """System-wide open file count, or 0 where /proc is unavailable (e.g. macOS): no budgeting."""
     try:
-        with open("/proc/sys/fs/file-nr") as f:
+        with open(FILE_NR) as f:
             return int(f.read().split()[0])
-    except OSError:
-        return 1 << 30
+    except (OSError, ValueError, IndexError):
+        return 0
 
 def main():
     ap = argparse.ArgumentParser()
@@ -64,6 +67,14 @@ def main():
     ap.add_argument("--read-only-workspace", action="store_true", help="resolve installed Lean and Lake artifacts without running Lake")
     ap.add_argument("--fd-budget", type=int, default=100000)
     ap.add_argument("--stagger", type=float, default=0.3, help="seconds between process starts once file-nr passes half of --fd-budget")
+    ap.add_argument("--fd-per-launch", type=int, default=25000,
+                    help="files a starting lean is assumed to open (all imported .oleans), counted against --fd-budget "
+                         "until it has run --fd-settle seconds or exited, so parallel threads cannot all pass the check at once")
+    ap.add_argument("--fd-settle", type=float, default=5.0, help="seconds after start before file-nr reflects a lean process")
+    ap.add_argument("--persistent-workers", type=int, default=0,
+                    help="keep N persistent Lean workers warm for migration probes before emitting .olean")
+    ap.add_argument("--progress-every", type=float, default=15.0,
+                    help="seconds between timestamped progress bar lines on stderr")
     a = ap.parse_args()
     src, out = os.path.abspath(a.src), os.path.abspath(a.out)
     env = dict(os.environ)
@@ -138,11 +149,18 @@ def main():
         pending[m] = sum(1 for d in ds if d in deps)
         if pending[m] == 0: push(m)
     launch = threading.Lock()
+    fd_budgeting = os.path.exists(FILE_NR)
+    inflight, inflight_lock = {}, threading.Lock()   # launch token -> time its fd reservation lapses
+
+    def reserved_fds():
+        now = time.monotonic()
+        with inflight_lock:
+            return a.fd_per_launch * sum(1 for t in inflight.values() if t > now)
 
     rules = None
     if a.migrate:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        from apply_rules import Rules, apply, rule_versions
+        from apply_rules import Rules, apply, rule_versions, write_atomic
         rules = Rules(a.migrate, {"removed_alias", "new_deprecation", "type_match"})
         from import_closure import restore
         versions = rule_versions(a.migrate)
@@ -156,32 +174,58 @@ def main():
     ARTS = (".olean", ".ilean", ".olean.server", ".olean.private")
 
     slow = threading.Semaphore(2)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from progress import ProgressTracker, log_line
+    worker_pool = None
+    if a.persistent_workers > 0:
+        log_line("dag_build", f"initializing {a.persistent_workers} persistent Lean workers (ws={a.ws})")
+        from lean_worker_pool import LeanWorkerPool
+        worker_pool = LeanWorkerPool(Path(a.ws), a.persistent_workers, lean_bin=lean, env=env)
+    tracker = ProgressTracker("dag_build", total=len(pending), interval_s=a.progress_every,
+                              heartbeat_s=max(30.0, a.progress_every * 2))
 
     def lean_run(m, root, pre):
         cmd = [lean, f"--root={root}", "--json", "-o", pre + ".olean"]
         if not a.omit_ilean:
             cmd += ["-i", pre + ".ilean"]
         cmd.append(os.path.join(root, *m.split(".")) + ".lean")
+        calls, kernel_s = 0, 0.0
         for attempt in range(6):
+            token = object()
             with launch:
                 if a.min_free_gib and shutil.disk_usage(out).free < a.min_free_gib * 1024**3:
                     raise RuntimeError(f"stopping build below {a.min_free_gib} GiB free")
-                while files_used() > a.fd_budget:
-                    time.sleep(0.5)
-                if files_used() > a.fd_budget // 2:   # near the cap: let file-nr catch up between starts
-                    time.sleep(a.stagger)
-            t = time.time()
+                if fd_budgeting:
+                    # file-nr lags a starting lean by seconds: count recent launches by estimate
+                    while files_used() + reserved_fds() > a.fd_budget:
+                        time.sleep(0.5)
+                    if files_used() + reserved_fds() > a.fd_budget // 2:   # near the cap: let file-nr catch up between starts
+                        time.sleep(a.stagger)
+                with inflight_lock:
+                    inflight[token] = time.monotonic() + a.fd_settle
+            t = time.monotonic()
+            calls += 1
             try:
                 p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=a.timeout)
+                kernel_s += time.monotonic() - t
                 outp, code = p.stdout + p.stderr, p.returncode
             except subprocess.TimeoutExpired:
+                kernel_s += time.monotonic() - t
                 outp, code = "timeout", -1
                 with slow:   # load-induced timeouts: one retry with 3x budget, few at a time
+                    t_retry = time.monotonic()
+                    calls += 1
+                    with inflight_lock:
+                        inflight[token] = time.monotonic() + a.fd_settle
                     try:
                         p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=3 * a.timeout)
                         outp, code = p.stdout + p.stderr, p.returncode
                     except subprocess.TimeoutExpired:
                         pass
+                    kernel_s += time.monotonic() - t_retry
+            finally:
+                with inflight_lock:
+                    inflight.pop(token, None)
             if "Too many open files" not in outp:
                 break
             time.sleep(5 * (attempt + 1))
@@ -200,8 +244,21 @@ def main():
                 try: os.remove(pre + ext)
                 except FileNotFoundError: pass
         if code < -1:
-            return "infrastructure", round(time.time() - t, 2), errs or [f"Lean exited {code}"]
-        return ("ok" if ok else ("timeout" if code == -1 else "error")), round(time.time() - t, 2), errs
+            return "infrastructure", round(kernel_s, 3), errs or [f"Lean exited {code}"], calls
+        return ("ok" if ok else ("timeout" if code == -1 else "error")), round(kernel_s, 3), errs, calls
+
+    def probe_run(m, text, root, pre):
+        """Use persistent worker pool for fast fail/pass probing; emit .olean once on pass."""
+        if worker_pool is None:
+            st, secs, errs, calls = lean_run(m, root, pre)
+            return st, secs, errs, calls, 0
+        d = worker_pool.check_detailed(m, text, timeout=a.timeout)
+        hb = d["heartbeats"]
+        if not d["ok"]:
+            st = "timeout" if d["errors"] == ["timeout"] else "error"
+            return st, d["kernel_wall_s"], d["errors"], d["lean_calls"], hb
+        st, s_emit, e_emit, c_emit = lean_run(m, root, pre)
+        return st, round(d["kernel_wall_s"] + s_emit, 3), e_emit, d["lean_calls"] + c_emit, hb
 
     def record_rule_status(m, status):
         if a.keep_unchanged:
@@ -210,113 +267,150 @@ def main():
             temporary.replace(path(m, ".status"))
 
     def build(m):
+        tracker.begin_item(m)
+        try:
+            return _build_inner(m)
+        finally:
+            tracker.end_item(m)
+
+    def _build_inner(m):
         if os.path.exists(path(m, ".olean")):
             if not (rules and a.keep_unchanged):
-                return m, "cached", 0, [], None
+                return m, "cached", 0.0, [], None, 0, 0
             provenance = Path(path(m, ".status"))
             if provenance.is_file():
-                return m, provenance.read_text(), 0, [], None
+                return m, provenance.read_text(), 0.0, [], None, 0, 0
         os.makedirs(os.path.dirname(path(m, "")), exist_ok=True)
         if not rules:
-            st, secs, errs = lean_run(m, src, path(m, ""))
-            return m, st, secs, errs[:5], None
+            st, secs, errs, calls, hb = probe_run(m, open(srcp(m), newline="").read(), src, path(m, "")) if worker_pool else (*lean_run(m, src, path(m, "")), 0)
+            return m, st, secs, errs[:5], None, calls, hb
         dst = os.path.join(mig, *m.split(".")) + ".lean"
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         before = open(srcp(m), newline="").read()
-        open(dst, "w").write(before)
-        st0, secs, errs0 = lean_run(m, mig, path(m, ""))
-        if a.keep_unchanged and st0 == "ok":
-            record_rule_status(m, "unchanged_ok")
-            return m, "unchanged_ok", secs, [], None
-        fixed, edits, _ = apply(before, rules)
-        source = "rules"
-        ov = a.overrides and os.path.join(a.overrides, *m.split(".")) + ".lean"
-        if ov and os.path.exists(ov):
-            fixed, edits, source = open(ov, newline="").read(), ["override"], "override"
-        cands = [(fixed, edits, source)] if edits else []
-        if st0 != "ok" and imp:
-            restored, added = restore(fixed if edits else before, *imp)
-            if added:
-                cands.append((restored, edits + [{"kind": "imports", "added": added}], source + "+imports" if edits else "imports"))
-        st1, errs1 = st0, errs0
-        for text, ed, how in cands:
-            open(dst, "w").write(text)
-            st1, s1, errs1 = lean_run(m, mig, path(m, ".rules"))
-            secs += s1
-            if st1 == "ok":
-                status = "ok_cleaned" if st0 == "ok" else "fixed_by_" + how.replace("+", "_")
-                record_rule_status(m, status)
-                for ext in ARTS:
-                    if os.path.exists(path(m, ".rules" + ext)): os.replace(path(m, ".rules" + ext), path(m, ext))
-                pair = {"file": m, "before": before, "after": text, "errors_before": errs0, "edits": ed, "source": how}
-                return m, status, secs, [], {"pair": pair}
-        text, ed = (cands[-1][0], cands[-1][1]) if cands else (before, [])
-        if didx and st0 != "ok":
-            text, ed, how = cands[-1] if cands else (before, [], "")
-            tried = set()
-            for _ in range(6):
-                text, added = decl_imports.add(text, errs1, didx)
-                kind, dropped = "decl_imports", []
-                if not added:
-                    for kind, fx in fixers:
-                        new, dropped = fx(text, errs1, didx)
-                        key = (kind, hash(new))
-                        if dropped and new != text and key not in tried:
-                            tried.add(key); text = new; break
-                        dropped = []
-                if not added and not dropped: break
-                ed = ed + [{"kind": "decl_imports", "added": added} if added else {"kind": kind, "lines": dropped}]
-                open(dst, "w").write(text)
-                st1, s1, errs1 = lean_run(m, mig, path(m, ".rules"))
-                secs += s1
+        write_atomic(dst, before)
+        # Candidates must sit at dst (lean takes the module name from --root=mig), so they are tried
+        # there; unless one is accepted, dst gets `before` back on every exit, including an
+        # exception or interrupt mid-trial, so a resumed run never finds an unverified candidate.
+        accepted = False
+        try:
+            st0, secs, errs0, calls, hb = probe_run(m, before, mig, path(m, ""))
+            if a.keep_unchanged and st0 == "ok":
+                record_rule_status(m, "unchanged_ok")
+                return m, "unchanged_ok", secs, [], None, calls, hb
+            fixed, edits, _ = apply(before, rules)
+            source = "rules"
+            ov = a.overrides and os.path.join(a.overrides, *m.split(".")) + ".lean"
+            if ov and os.path.exists(ov):
+                fixed, edits, source = open(ov, newline="").read(), ["override"], "override"
+            cands = [(fixed, edits, source)] if edits else []
+            if st0 != "ok" and imp:
+                restored, added = restore(fixed if edits else before, *imp)
+                if added:
+                    cands.append((restored, edits + [{"kind": "imports", "added": added}], source + "+imports" if edits else "imports"))
+            st1, errs1 = st0, errs0
+            for text, ed, how in cands:
+                write_atomic(dst, text)
+                st1, s1, errs1, c1, h1 = probe_run(m, text, mig, path(m, ".rules"))
+                secs += s1; calls += c1; hb += h1
                 if st1 == "ok":
-                    how = (how + "+" if how else "") + "errfix"
-                    status = "fixed_by_" + how.replace("+", "_")
+                    status = "ok_cleaned" if st0 == "ok" else "fixed_by_" + how.replace("+", "_")
                     record_rule_status(m, status)
                     for ext in ARTS:
                         if os.path.exists(path(m, ".rules" + ext)): os.replace(path(m, ".rules" + ext), path(m, ext))
+                    accepted = True
                     pair = {"file": m, "before": before, "after": text, "errors_before": errs0, "edits": ed, "source": how}
-                    return m, status, secs, [], {"pair": pair}
-        open(dst, "w").write(before)
-        if st0 == "ok":
-            return m, ("unchanged_ok_rules_broke" if cands else "unchanged_ok"), secs, errs1[:5], None
-        status = "needs_model" if st1 == "error" and cands else st1
-        return m, status, secs, errs1[:5], {"todo": {"module": m, "errors": errs1, "errors_unchanged": errs0, "edits": ed, "after": text}}
+                    return m, status, round(secs, 3), [], {"pair": pair}, calls, hb
+            text, ed = (cands[-1][0], cands[-1][1]) if cands else (before, [])
+            if didx and st0 != "ok":
+                text, ed, how = cands[-1] if cands else (before, [], "")
+                tried = set()
+                for _ in range(6):
+                    text, added = decl_imports.add(text, errs1, didx)
+                    kind, dropped = "decl_imports", []
+                    if not added:
+                        for kind, fx in fixers:
+                            new, dropped = fx(text, errs1, didx)
+                            key = (kind, hash(new))
+                            if dropped and new != text and key not in tried:
+                                tried.add(key); text = new; break
+                            dropped = []
+                    if not added and not dropped: break
+                    ed = ed + [{"kind": "decl_imports", "added": added} if added else {"kind": kind, "lines": dropped}]
+                    write_atomic(dst, text)
+                    st1, s1, errs1, c1, h1 = probe_run(m, text, mig, path(m, ".rules"))
+                    secs += s1; calls += c1; hb += h1
+                    if st1 == "ok":
+                        how = (how + "+" if how else "") + "errfix"
+                        status = "fixed_by_" + how.replace("+", "_")
+                        record_rule_status(m, status)
+                        for ext in ARTS:
+                            if os.path.exists(path(m, ".rules" + ext)): os.replace(path(m, ".rules" + ext), path(m, ext))
+                        accepted = True
+                        pair = {"file": m, "before": before, "after": text, "errors_before": errs0, "edits": ed, "source": how}
+                        return m, status, round(secs, 3), [], {"pair": pair}, calls, hb
+            if st0 == "ok":
+                return m, ("unchanged_ok_rules_broke" if cands else "unchanged_ok"), round(secs, 3), errs1[:5], None, calls, hb
+            status = "needs_model" if st1 == "error" and cands else st1
+            return m, status, round(secs, 3), errs1[:5], {"todo": {"module": m, "errors": errs1, "errors_unchanged": errs0, "edits": ed, "after": text}}, calls, hb
+        finally:
+            if not accepted:
+                write_atomic(dst, before)
 
     counts, done, total = {}, 0, len(pending)
+    total_lean_calls, total_kernel_wall_s, total_heartbeats = 0, 0.0, 0
     last = time.time()
-    with cf.ThreadPoolExecutor(a.j) as ex:
-        running = set()
-        while ready or running:
-            while ready and len(running) < a.j:
-                running.add(ex.submit(build, heapq.heappop(ready)[1]))
-            fin, running = cf.wait(running, return_when=cf.FIRST_COMPLETED)
-            for f in fin:
-                m, st, secs, errs, extra = f.result()
-                if extra and "pair" in extra: pairs.write(json.dumps(extra["pair"]) + "\n")
-                if extra and "todo" in extra: todo.write(json.dumps(extra["todo"]) + "\n")
-                done += 1; counts[st] = counts.get(st, 0) + 1
-                if st != "cached" or a.log_cached:
-                    log.write(json.dumps({"module": m, "status": st, "seconds": secs, "errors": errs}) + "\n")
-                if st in ("ok", "cached", "unchanged_ok", "ok_cleaned", "unchanged_ok_rules_broke") or st.startswith("fixed_by_"):
-                    for r in rdeps[m]:
-                        if r in pending:
-                            pending[r] -= 1
-                            if pending[r] == 0: push(r)
-                else:
-                    stack = list(rdeps[m])
-                    while stack:
-                        r = stack.pop()
-                        if state.get(r) == "blocked" or r not in pending: continue
-                        state[r] = "blocked"; counts["blocked"] = counts.get("blocked", 0) + 1
-                        log.write(json.dumps({"module": r, "status": "blocked", "by": m}) + "\n")
-                        stack.extend(rdeps[r])
-            if time.time() - last > 60:
-                log.flush(); last = time.time()
-                if rules: pairs.flush(); todo.flush()
-                print(f"[{time.time()-t0:.0f}s] {done}/{total} {counts} files={files_used()}", file=sys.stderr, flush=True)
+    tracker.start(detail=f"jobs={a.j} persistent_workers={a.persistent_workers}")
+    try:
+        with cf.ThreadPoolExecutor(a.j) as ex:
+            running = set()
+            while ready or running:
+                while ready and len(running) < a.j:
+                    running.add(ex.submit(build, heapq.heappop(ready)[1]))
+                fin, running = cf.wait(running, return_when=cf.FIRST_COMPLETED)
+                for f in fin:
+                    m, st, secs, errs, extra, calls, hb = f.result()
+                    total_lean_calls += calls
+                    total_kernel_wall_s += secs
+                    total_heartbeats += hb
+                    if extra and "pair" in extra: pairs.write(json.dumps(extra["pair"]) + "\n")
+                    if extra and "todo" in extra: todo.write(json.dumps(extra["todo"]) + "\n")
+                    done += 1; counts[st] = counts.get(st, 0) + 1
+                    blocked_now = 0
+                    if st != "cached" or a.log_cached:
+                        log.write(json.dumps({
+                            "module": m, "status": st, "seconds": secs,
+                            "kernel_wall_s": secs, "lean_calls": calls, "heartbeats": hb, "errors": errs,
+                        }) + "\n")
+                    if st in ("ok", "cached", "unchanged_ok", "ok_cleaned", "unchanged_ok_rules_broke") or st.startswith("fixed_by_"):
+                        for r in rdeps[m]:
+                            if r in pending:
+                                pending[r] -= 1
+                                if pending[r] == 0: push(r)
+                    else:
+                        stack = list(rdeps[m])
+                        while stack:
+                            r = stack.pop()
+                            if state.get(r) == "blocked" or r not in pending: continue
+                            state[r] = "blocked"; counts["blocked"] = counts.get("blocked", 0) + 1
+                            blocked_now += 1
+                            log.write(json.dumps({"module": r, "status": "blocked", "by": m}) + "\n")
+                            stack.extend(rdeps[r])
+                    summary_str = " ".join(f"{k}={v}" for k, v in sorted(counts.items())) + f" files={files_used()}"
+                    tracker.step(1 + blocked_now, item=m, extra=summary_str)
+                if time.time() - last > 60:
+                    log.flush(); last = time.time()
+                    if rules: pairs.flush(); todo.flush()
+                    print(f"[{time.time()-t0:.0f}s] {done}/{total} {counts} files={files_used()}", file=sys.stderr, flush=True)
+    finally:
+        tracker.finish(extra=" ".join(f"{k}={v}" for k, v in sorted(counts.items())) + f" lean_calls={total_lean_calls}")
+        if worker_pool is not None:
+            worker_pool.close()
     log.close()
-    print(json.dumps({"modules": len(deps), "seconds": round(time.time() - t0), **counts}))
+    print(json.dumps({
+        "modules": len(deps), "seconds": round(time.time() - t0),
+        "lean_calls": total_lean_calls, "kernel_wall_s": round(total_kernel_wall_s, 3),
+        "heartbeats": total_heartbeats, **counts,
+    }))
 
 if __name__ == "__main__":
     main()

@@ -12,8 +12,16 @@ to OUT_DIR/todo.jsonl with their errors, the input set for the model.
 import argparse, json, os, sys
 sys.path.insert(0, os.path.dirname(__file__))
 from compile import compile_one
-from apply_rules import Rules, apply
+from apply_rules import Rules, apply, write_atomic
 import concurrent.futures as cf
+
+def migrated_path(out, f):
+    """OUT/migrated/<f's path relative to the cwd> (absolute path if f lies outside it), so that
+    A/Basic.lean and B/Basic.lean do not overwrite each other."""
+    rel = os.path.relpath(os.path.abspath(f))
+    if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        rel = os.path.abspath(f).lstrip(os.sep)
+    return os.path.join(out, "migrated", rel)
 
 def run(f, a, rules):
     old = compile_one(a.old_env, f, a.timeout)
@@ -27,8 +35,9 @@ def run(f, a, rules):
     r["n_edits"], r["n_ambiguous"] = len(edits), len(amb)
     if new["ok"] and not edits:
         r["status"] = "unchanged_ok"; return r, None
-    dst = os.path.join(a.out, "migrated", os.path.basename(f))
-    open(dst, "w").write(fixed)
+    dst = migrated_path(a.out, f)
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    write_atomic(dst, fixed)
     after = compile_one(a.new_env, dst, a.timeout)
     r["rules_ok"], r["errors_after_rules"] = after["ok"], after["errors"]
     r["deprecations_after_rules"] = len(after["deprecations"])
