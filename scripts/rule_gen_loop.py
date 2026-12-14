@@ -164,15 +164,30 @@ def _rulegen_feedback(ab: dict) -> str:
     lines.append("Propose a revised ruleset as a single JSON object (same schema).")
     return "\n".join(lines)
 
+# Only these graph.jsonl fields are used here; the rest (mathlib_imports, ...) is dropped on load.
+_GRAPH_KEEP = ("module", "path", "kind", "depth", "topo_rank", "in_degree", "deps")
+
+
 def load_graph_ordered(step0_dir: Path) -> tuple[list[dict], dict[str, dict]]:
+    """Stream graph.jsonl (millions of rows) keeping only the fields the loop needs.
+
+    Module names are interned so each `deps` entry is a reference to the one shared string
+    rather than its own copy: with ~35M edges that is the difference between ~0.3 GB and ~4 GB.
+    """
+    intern = sys.intern
     rows = []
     by_mod = {}
-    for line in (step0_dir / "graph.jsonl").read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        r = json.loads(line)
-        rows.append(r)
-        by_mod[r["module"]] = r
+    with (step0_dir / "graph.jsonl").open(encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            full = json.loads(line)
+            r = {k: full[k] for k in _GRAPH_KEEP if k in full}
+            r["module"] = intern(r["module"])
+            if "deps" in r:
+                r["deps"] = tuple(intern(d) for d in r["deps"])
+            rows.append(r)
+            by_mod[r["module"]] = r
     rows.sort(key=lambda r: r["topo_rank"])
     return rows, by_mod
 
@@ -376,7 +391,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 batch_src_dir = batch_stage_dir
 
             tracker = ProgressTracker(f"step1_2:{b_tag}", total=len(work_items), interval_s=15.0, heartbeat_s=30.0)
-            tracker.start(detail=f"ruleset=r_{current_ruleset_idx:03d} jobs={getattr(args, 'jobs', 1)}")
+            tracker.start(detail=f"ruleset r_{current_ruleset_idx:03d}, {getattr(args, 'jobs', 1)} parallel jobs")
 
             batch_logs = []
             llm_records = []      # full fixer / rule-gen exchanges -> b_<n>/llm_logs.jsonl.gz
@@ -450,9 +465,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         b_stats["kernel_wall_s"] = round(b_stats["kernel_wall_s"] + rec["kernel_wall_s"], 3)
                         b_stats["cost_usd"] = round(b_stats["cost_usd"] + rec["cost_usd"], 8)
                         batch_logs.append(rec)
-                        llm_cnt = b_stats["fixed_by_llm"]
                     tracker.end_item(mod)
-                    tracker.step(1, item=mod, extra=step_extra or f"{status_str} llm={llm_cnt}")
+                    tracker.step(1, item=mod, outcome=_OUTCOME_LABELS.get(status_str, status_str.replace("_", " ")))
 
                 with state_lock:
                     bad_old_dep = next((d for d in row.get("deps", ()) if old_status.get(d) != "ok"), None)
@@ -831,6 +845,12 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             # were fixed by the rules alone (no LLM).
             b_stats["hit_rate"] = (round(b_stats["fixed_by_rules"] / b_stats["broken_new"], 4)
                                    if b_stats["broken_new"] else None)
+            s = b_stats
+            log_line("rule_gen_loop", f"[{b_tag}] results: {s['total']} files | {args.from_v} ok {s['old_ok']}, "
+                     f"failed {s['old_failed']} | no change needed {s['unchanged_ok']} | broke under {args.to_v} "
+                     f"{s['broken_new']}: fixed by rules {s['fixed_by_rules']}, by LLM {s['fixed_by_llm']}, "
+                     f"deferred {s['deferred']}, blocked {s['blocked']}, failed {s['failed']} | hit rate "
+                     + (f"{s['hit_rate']:.1%}" if s["hit_rate"] is not None else "n/a"))
 
             # Package <50MB topo-level release tarballs (ruleset + logs + migrated sources + .oleans).
             rel_txt_set = {r["path"] for r in batch_logs if new_status.get(r["module"]) == "ok"}
@@ -841,6 +861,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             rel_out = releases_dir / f"{b_tag}_r_{current_ruleset_idx:03d}"
             rel_manifest = pack_topo_tarballs.pack_release(
                 args.step0_dir / "graph.jsonl", mig_src, rel_out,
+                rows=[r for r in batch_logs if r.get("path") in rel_txt_set],
                 build_dir=build_new, only_paths=rel_txt_set,
                 max_bytes=args.max_tarball_bytes, materialize_levels=True,
                 extra_files=extra_files,
@@ -889,6 +910,14 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     }
     (out_dir / "run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n", encoding="utf-8")
     return run_summary
+
+
+# Short labels for the progress bar's outcome tally (other statuses are shown with spaces for "_").
+_OUTCOME_LABELS = {
+    "unchanged_ok": "no change",
+    "fixed_by_rules": "fixed by rules",
+    "fixed_by_llm": "fixed by LLM",
+}
 
 
 def _check_formalpedia_commit(args) -> dict | None:

@@ -66,7 +66,10 @@ done
 # Run sequentially: two concurrent `cache get` runs share ~/.cache/mathlib and can
 # report success without unpacking into the second workspace.
 for v in $VERSIONS; do
-  ( cd "$ROOT/$v" && lake update && lake exe cache get! )
+  # `lake update` already runs Mathlib's `cache get` in its post-update hook; fetch again only if that
+  # left the oleans missing (`get!` re-downloads and re-unpacks all ~9k files, which takes a while).
+  ( cd "$ROOT/$v" && lake update \
+      && { test -f .lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean || lake exe cache get!; } )
   test -f "$ROOT/$v/.lake/packages/mathlib/.lake/build/lib/lean/Mathlib.olean" \
     || { echo "Mathlib oleans missing for $v" >&2; exit 1; }
 done

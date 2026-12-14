@@ -102,12 +102,19 @@ def pack_items_under_limit(items: list[tuple[Path, str]], out_dir: Path, prefix:
     return tarballs
 
 
-def load_levels(graph_path: Path, only_paths: set[str] | None = None) -> dict[int, list[dict]]:
+def _iter_graph(graph_path: Path):
+    """Stream graph.jsonl row by row (it can be several GB; never read it whole)."""
+    with graph_path.open(encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                yield json.loads(line)
+
+
+def load_levels(graph_path: Path, only_paths: set[str] | None = None,
+                rows=None) -> dict[int, list[dict]]:
+    """Group rows by depth; `rows` (already in memory) skips reading graph_path at all."""
     levels: dict[int, list[dict]] = defaultdict(list)
-    for line in graph_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line)
+    for row in (rows if rows is not None else _iter_graph(graph_path)):
         if only_paths is not None and row["path"] not in only_paths and row["module"] not in only_paths:
             continue
         levels[int(row["depth"])].append(row)
@@ -119,13 +126,15 @@ def load_levels(graph_path: Path, only_paths: set[str] | None = None) -> dict[in
 def pack_release(graph_path: Path, src_dir: Path, out_dir: Path, *,
                  build_dir: Path | None = None, only_paths: set[str] | None = None,
                  max_bytes: int = DEFAULT_MAX_BYTES, materialize_levels: bool = False,
-                 extra_files: list[tuple[Path, str]] | None = None) -> dict:
-    """Create level-grouped source and .olean <50MB tarballs plus manifest.json."""
+                 extra_files: list[tuple[Path, str]] | None = None, rows=None) -> dict:
+    """Create level-grouped source and .olean <50MB tarballs plus manifest.json.
+
+    `rows`: graph rows (path, module, depth) already in memory; then graph_path is not re-read."""
     out_dir.mkdir(parents=True, exist_ok=True)
     tar_dir = out_dir / "tarballs"
     tar_dir.mkdir(parents=True, exist_ok=True)
 
-    levels = load_levels(graph_path, only_paths=only_paths)
+    levels = load_levels(graph_path, only_paths=only_paths, rows=rows)
     manifest: dict = {
         "max_bytes": max_bytes,
         "levels": {},

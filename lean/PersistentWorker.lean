@@ -5,7 +5,8 @@ open Lean Elab
 abbrev ImportKey := Bool × Array Import
 abbrev ImportCache := Array (ImportKey × Environment)
 
-def maxCacheEntries : Nat := 8
+-- Each cached Mathlib environment costs on the order of a GB per worker process; keep few.
+def maxCacheEntries : Nat := 2
 
 def findCached? (cache : ImportCache) (key : ImportKey) : Option (Environment × ImportCache) := do
   let idx ← cache.findIdx? (fun entry => entry.1 == key)

@@ -89,9 +89,9 @@ class Step0AndInfraTests(unittest.TestCase):
             tr.step(2, item="Solutions.Slow")
             tr.finish()
         out = buf.getvalue()
-        self.assertIn("HEARTBEAT (no completion for", out)
-        self.assertIn("active=[Solutions.Slow(", out)
-        self.assertIn("DONE | 2/2 (100.0%)", out)
+        self.assertIn("still working (nothing finished for", out)
+        self.assertNotIn("Solutions.Slow", out)          # file names are not printed
+        self.assertIn("2/2 100% | took", out)
 
         # Verify persistent pool routing + timeout recovery
         class FakePopen:
