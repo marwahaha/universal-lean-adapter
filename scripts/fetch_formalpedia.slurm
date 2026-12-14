@@ -33,6 +33,8 @@
 #   SQFS_TOOLS       prefix with bin/sqfstar; installed there via micromamba if missing
 #                    (default: $SCRATCH/sqfs-tools)
 #   MIN_FRACTION     required share of the manifest counts (default: 0.99)
+#   SQFS_MEM         sqfstar cache size, e.g. 16G (default: 1/4 of the job's memory). sqfstar otherwise
+#                    sizes its caches from the node's total RAM and gets OOM-killed by Slurm.
 #   KEEP_DOWNLOAD=1  keep the bare clone / tarball after a verified build (default: delete it)
 #   FORCE_DOWNLOAD=1 ignore a previously completed download
 #   GIT_URL, TARBALL_URL  sources (default: github.com/prove2me/formalpedia, branch main)
@@ -41,7 +43,7 @@
 #SBATCH --ntasks-per-node=1
 #SBATCH --cpus-per-task=8
 #SBATCH --time=12:00:00
-#SBATCH --mem=32GB
+#SBATCH --mem=64GB
 #SBATCH --job-name=fp-fetch
 #SBATCH --mail-type=ALL
 #SBATCH --mail-user=pa2439@nyu.edu
@@ -65,6 +67,12 @@ MIN_FRACTION="${MIN_FRACTION:-0.99}"
 GIT_URL="${GIT_URL:-https://github.com/prove2me/formalpedia.git}"
 TARBALL_URL="${TARBALL_URL:-https://codeload.github.com/prove2me/formalpedia/tar.gz/refs/heads/main}"
 NPROC="${SLURM_CPUS_PER_TASK:-$(nproc)}"
+# SLURM_MEM_PER_NODE is in MB; give sqfstar a quarter of it (min 2G) so the job stays under --mem.
+if [ -z "${SQFS_MEM:-}" ]; then
+    if [ -n "${SLURM_MEM_PER_NODE:-}" ]; then SQFS_MEM="$(( SLURM_MEM_PER_NODE / 4 > 2048 ? SLURM_MEM_PER_NODE / 4 : 2048 ))M"
+    else SQFS_MEM=8G; fi
+fi
+SQFSTAR=(sqfstar -comp zstd -processors "$NPROC" -mem "$SQFS_MEM")
 
 BARE="$WORK_DIR/formalpedia.git"
 TARBALL="$WORK_DIR/formalpedia-main.tar.gz"
@@ -75,7 +83,7 @@ export GIT_TERMINAL_PROMPT=0
 mkdir -p "$WORK_DIR" "$(dirname "$OUT_SQF")"
 trap 'rm -f "$MANIFEST" "$LISTING"' EXIT
 case "$ROUTE" in auto|git|tarball) ;; *) die "ROUTE must be auto, git or tarball (got '$ROUTE')";; esac
-log "route=$ROUTE repo=$REPO out=$OUT_SQF work=$WORK_DIR env=$ENV_DIR cpus=$NPROC"
+log "route=$ROUTE repo=$REPO out=$OUT_SQF work=$WORK_DIR env=$ENV_DIR cpus=$NPROC sqfstar_mem=$SQFS_MEM"
 
 # ---------------------------------------------------------------------------------------------
 # 0. Tools: squashfs-tools >= 4.6 (sqfstar), plus git/pigz if missing. No root or container:
@@ -113,17 +121,19 @@ route_git() {
         rm -rf "$BARE"
         log "cloning $GIT_URL (shallow, bare)"
         if ! git clone --bare --depth 1 --single-branch --branch main "$GIT_URL" "$BARE"; then
-            log "git clone failed"; rm -rf "$BARE"; return 1
+            log "git clone failed"; rm -rf "$BARE"; return 1   # download failure: tarball may help
         fi
         git -C "$BARE" rev-parse --verify -q "HEAD:envs/$ENV_DIR" >/dev/null \
             || { log "envs/$ENV_DIR not found in the cloned snapshot"; return 1; }
         log "cloned $(git -C "$BARE" rev-parse --short HEAD) ($(du -sh "$BARE" | cut -f1))"
     fi
     git -C "$BARE" show "HEAD:MANIFEST.json" > "$MANIFEST" || { log "MANIFEST.json missing"; return 1; }
-    log "building $NEW_SQF from git archive (zstd, $NPROC processors)"
+    log "building $NEW_SQF from git archive (zstd, $NPROC processors, cache $SQFS_MEM)"
     if ! git -C "$BARE" archive --format=tar --prefix="$ENV_DIR/" "HEAD:envs/$ENV_DIR" \
-            | sqfstar -comp zstd -processors "$NPROC" "$NEW_SQF"; then
-        log "image build from git archive failed"; rm -f "$NEW_SQF"; return 1
+            | "${SQFSTAR[@]}" "$NEW_SQF"; then
+        # The clone is fine, so the tarball would fail the same way: keep the clone and stop (return 2).
+        log "image build from git archive failed (if sqfstar was Killed: out of memory; lower SQFS_MEM or raise --mem)"
+        rm -f "$NEW_SQF"; return 2
     fi
 }
 
@@ -149,7 +159,7 @@ route_tarball() {
         touch "$TARBALL.complete"
         log "downloaded $(du -h "$TARBALL" | cut -f1)"
     fi
-    log "building $NEW_SQF from tarball (zstd, $NPROC processors)"
+    log "building $NEW_SQF from tarball (zstd, $NPROC processors, cache $SQFS_MEM)"
     if ! "${DECOMP[@]}" "$TARBALL" \
             | python3 -c '
 import sys, tarfile
@@ -167,7 +177,7 @@ for m in src:
         dst.addfile(m, src.extractfile(m) if m.isfile() else None)
 dst.close()
 ' "$ENV_DIR" "$MANIFEST" \
-            | sqfstar -comp zstd -processors "$NPROC" "$NEW_SQF"; then
+            | "${SQFSTAR[@]}" "$NEW_SQF"; then
         log "image build from tarball failed (truncated download?); it will be re-downloaded next run"
         rm -f "$NEW_SQF" "$TARBALL.complete"; return 1
     fi
@@ -179,9 +189,10 @@ dst.close()
 # ---------------------------------------------------------------------------------------------
 USED=""
 if [ "$ROUTE" != "tarball" ]; then
-    if route_git; then USED=git
-    elif [ "$ROUTE" = "auto" ]; then log "falling back to the tarball route"
-    else die "git route failed"
+    rc=0; route_git || rc=$?
+    if [ "$rc" = "0" ]; then USED=git
+    elif [ "$rc" = "1" ] && [ "$ROUTE" = "auto" ]; then log "falling back to the tarball route"
+    else die "git route failed (clone kept at $BARE; rerun to reuse it)"
     fi
 fi
 if [ -z "$USED" ]; then
