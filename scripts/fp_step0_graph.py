@@ -276,6 +276,43 @@ def compute_depths(ordered: list[str], deps: dict[str, list[str]], valid: set[st
     return depths
 
 
+
+def _count_lines(path: Path) -> int:
+    n = 0
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 24), b""):
+            n += chunk.count(b"\n")
+    return n
+
+
+def snapshot_completeness(corpus_root: Path | None, resolved_edges: int, missing_edges: int) -> dict:
+    """Flag an incomplete corpus copy.
+
+    A complete Formalpedia environment has (almost) no imports of corpus modules that are absent
+    (upstream MANIFEST.json reports unresolved_statement_imports == []). It also ships its own edge
+    list as graph-NNN.jsonl (one line per edge), which we compare against the edges we parsed.
+    """
+    import_edges = resolved_edges + missing_edges
+    out: dict = {"import_edges_parsed": import_edges, "resolved_fraction":
+                 round(resolved_edges / import_edges, 4) if import_edges else 1.0,
+                 "upstream_graph_edges": None, "upstream_graph_shards": 0, "warnings": []}
+    if import_edges and missing_edges > 0.01 * import_edges:
+        out["warnings"].append(
+            f"{missing_edges:,} of {import_edges:,} corpus imports ({100 * missing_edges / import_edges:.1f}%) "
+            f"point at modules not in this snapshot; the corpus copy is probably incomplete "
+            f"(see missing_deps.jsonl)")
+    shards = sorted(corpus_root.glob("graph-*.jsonl")) if corpus_root is not None else []
+    if shards:
+        upstream = sum(_count_lines(p) for p in shards)
+        out["upstream_graph_edges"], out["upstream_graph_shards"] = upstream, len(shards)
+        # Upstream edges are per theorem (statement/solution), not per file, so only a large gap is a signal.
+        if upstream and resolved_edges < 0.5 * upstream:
+            out["warnings"].append(
+                f"upstream graph-*.jsonl lists {upstream:,} edges but only {resolved_edges:,} resolve here "
+                f"({100 * resolved_edges / upstream:.1f}%)")
+    return out
+
+
 def doubling_batches(ordered: list[str], base_size: int, max_batch_size: int | None = None) -> list[list[str]]:
     """Partition `ordered` into batches b_1, b_2, ... with sizes base_size * 2^(i-1)."""
     if base_size < 1:
@@ -307,6 +344,7 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
 
     use_sqsh = archive is not None or squashfs_reader.is_squashfs_path(src)
     own_archive = False
+    corpus_root: Path | None = None  # set in directory mode; used for the upstream graph-*.jsonl cross-check
     if use_sqsh and archive is None:
         archive = squashfs_reader.SquashFSArchive(src, prefix=sqsh_prefix)
         own_archive = True
@@ -367,6 +405,7 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
                 tracker.finish()
         else:
             src_dir = squashfs_reader.resolve_corpus_dir(src, targets)
+            corpus_root = src_dir
             log_line("step0", f"scanning .lean files under {src_dir} targets={list(targets)}")
             files: list[tuple[str, str, Path]] = []
             for target in targets:
@@ -500,7 +539,12 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
         for c in sorted(comps, key=lambda c: (-len(c), c[0]))[:10]
     ]
 
+    completeness = snapshot_completeness(corpus_root, total_edges, len(missing_refs))
+    for w in completeness["warnings"]:
+        log_line("step0", f"WARNING: {w}")
+
     stats = {
+        "completeness": completeness,
         "src": str(src),
         "targets": list(targets),
         "elapsed_seconds": round(time.monotonic() - t0, 3),
@@ -542,6 +586,7 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
         "# Formalpedia Dependency Graph Statistics (Step 0)",
         "",
         f"- **Source:** `{src}`",
+        *[f"- **WARNING:** {w}" for w in completeness["warnings"]],
         f"- **Total files:** {len(nodes):,} ({', '.join(f'{k}: {v:,}' for k, v in sorted(kind_counts.items()))})",
         f"- **Total dependency edges:** {total_edges:,} (missing edges: {len(missing_refs):,}, cycle nodes: {len(cycle_nodes):,})",
         f"- **Total bytes:** {sum(sizes.values()):,}",
