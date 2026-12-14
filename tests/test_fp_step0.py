@@ -48,8 +48,11 @@ class Step0AndInfraTests(unittest.TestCase):
             self.assertEqual(stats["totals"]["missing_dep_edges"], 0)
             self.assertEqual(stats["totals"]["cycle_nodes"], 0)
             self.assertEqual(stats["depth"]["max"], 2)
-            # Doubling batches from base=2: 2, 4, 3 (remainder)
-            self.assertEqual([b["size"] for b in stats["doubling_batches"]["batches"]], [2, 4, 3])
+            # Level-pure doubling batches from base=2 (cap doubles globally):
+            # depth 0 has 6 files -> 2, 4; depth 1 (T1, S2) -> 2; depth 2 (S1) -> 1.
+            batches = stats["doubling_batches"]["batches"]
+            self.assertEqual([b["size"] for b in batches], [2, 4, 2, 1])
+            self.assertEqual([b["level"] for b in batches], [0, 0, 1, 2])
             self.assertTrue((out / "batches" / "b_001.txt").is_file())
             self.assertTrue((out / "stats.md").is_file())
 

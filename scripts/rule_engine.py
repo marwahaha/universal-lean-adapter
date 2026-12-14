@@ -391,14 +391,18 @@ def _merge_atoms(atoms: list[tuple[str, dict]]) -> dict:
 def ab_filter_rules(prev_dir: Path, candidate_dir: Path, proposal: dict, *,
                     verify_fn, failing_samples: list[dict],
                     regression_samples: list[dict]) -> dict:
-    """Promote only rules in `proposal` that help failing_samples and cause 0 regressions on regression_samples.
+    """Accept the proposed ruleset only if it raises the resolution rate of the A/B sample set.
 
     `verify_fn(module, source_text) -> (ok: bool, errors: list[str])`
 
-    Every check applies the FULL candidate ruleset to each sample's source (the text a real run would
-    feed to `apply_ruleset`) and verifies it; results are memoized on (module, text). Rules are first
-    screened one at a time, then the accepted set is re-tested together; if the combination regresses,
-    rules are re-added greedily, keeping only those that keep the combined set non-regressing.
+    Sample set = failing_samples (this batch's broken files) + regression_samples (files that passed
+    in earlier batches). Resolution rate of a ruleset = share of the sample set that compiles after the
+    ruleset is applied to each sample's ORIGINAL source (exactly what a real run feeds `apply_ruleset`).
+
+    The candidate = r_{i-1} + every rule of the proposal that can be built (invalid rules are dropped).
+    It is accepted iff its resolution rate is strictly higher than r_{i-1}'s, even if it breaks some
+    previously passing files; otherwise nothing is accepted and the caller may ask the rule-gen LLM
+    again. Results are memoized on (module, text).
     """
     memo: dict[tuple[str, str], tuple[bool, list]] = {}
 
@@ -409,101 +413,80 @@ def ab_filter_rules(prev_dir: Path, candidate_dir: Path, proposal: dict, *,
             memo[key] = (bool(ok), list(errs or []))
         return memo[key]
 
-    def _run(ruleset_dir: Path, row: dict) -> tuple[bool, list]:
+    def _resolved(ruleset_dir: Path, row: dict) -> bool:
         rewritten, _, _ = apply_ruleset(row["source"], ruleset_dir, row.get("errors"))
-        return _verify(row["module"], rewritten)
+        return _verify(row["module"], rewritten)[0]
 
-    # Baselines under prev_dir. Regression samples that already fail under r_{i-1} are reported
-    # (r_{i-1} breaks a passing file) and excluded from the gate, since no candidate can fix that.
-    base_fail_errs = {}
-    for row in failing_samples:
-        ok, errs = _run(prev_dir, row)
-        base_fail_errs[row["module"]] = (ok, len(errs))
-    prev_breaks = [row["module"] for row in regression_samples if not _run(prev_dir, row)[0]]
-    gate_samples = [row for row in regression_samples if row["module"] not in set(prev_breaks)]
+    samples: list[dict] = []
+    seen: set[str] = set()
+    for row in [*failing_samples, *regression_samples]:
+        if row["module"] not in seen:
+            seen.add(row["module"])
+            samples.append(row)
+    regression_mods = {row["module"] for row in regression_samples}
 
-    def _check(ruleset_dir: Path) -> dict:
-        for row in gate_samples:
-            if not _run(ruleset_dir, row)[0]:
-                return {"regressed": row["module"], "worsened": None, "improved": 0}
-        improved, worsened = 0, None
-        for row in failing_samples:
-            ok, errs = _run(ruleset_dir, row)
-            was_ok, prev_n = base_fail_errs[row["module"]]
-            if (ok and not was_ok) or (not ok and len(errs) < prev_n):
-                improved += 1
-            elif (was_ok and not ok) or len(errs) > prev_n:
-                worsened = worsened or row["module"]
-        return {"regressed": None, "worsened": worsened, "improved": improved}
+    base = {row["module"]: _resolved(prev_dir, row) for row in samples}
+    prev_breaks = sorted(m for m in regression_mods if not base[m])   # r_{i-1} already breaks these
 
-    # Split proposal into individual atomic candidate rules + optional script.
+    # Split the proposal into atomic rules; drop the ones that cannot be built at all.
     atoms: list[tuple[str, dict]] = []
     for key in _ATOM_KEYS:
         for r in proposal.get(key) or []:
             atoms.append((key, {key: [r]}))
     if isinstance(proposal.get("custom_fixers_py"), str) and proposal["custom_fixers_py"].strip():
         atoms.append(("custom_fixers_py", {"custom_fixers_py": proposal["custom_fixers_py"]}))
-
-    accepted: list[tuple[str, dict]] = []
+    valid: list[tuple[str, dict]] = []
     rejected: list[dict] = []
-    best_single = 0
     tmp_probe = candidate_dir.parent / (candidate_dir.name + ".ab_probe")
-
     try:
-        # 1. Screen each rule alone: 0 regressions, no failing sample worse, >=1 improved.
         for kind, single in atoms:
             try:
-                clone_and_extend_ruleset(prev_dir, tmp_probe, single)
+                res = clone_and_extend_ruleset(prev_dir, tmp_probe, single)
+                if not any(res["added"].values()):
+                    rejected.append({"kind": kind, "rule": single,
+                                     "reason": "invalid: malformed, unsafe or already in the ruleset"})
+                    continue
+                valid.append((kind, single))
             except Exception as exc:
                 rejected.append({"kind": kind, "rule": single, "reason": f"invalid: {exc}"})
-                continue
-            c = _check(tmp_probe)
-            if c["regressed"]:
-                rejected.append({"kind": kind, "rule": single, "reason": f"regressed: {c['regressed']}"})
-            elif c["worsened"]:
-                rejected.append({"kind": kind, "rule": single, "reason": f"worsened: {c['worsened']}"})
-            elif c["improved"] > 0:
-                accepted.append((kind, single))
-                best_single = max(best_single, c["improved"])
-            else:
-                rejected.append({"kind": kind, "rule": single, "reason": "no_improvement"})
 
-        # 2. Re-test the accepted set together; greedy fallback if the combination regresses.
-        combined_check = None
-        greedy = False
-        if len(accepted) > 1:
-            clone_and_extend_ruleset(prev_dir, tmp_probe, _merge_atoms(accepted))
-            combined_check = _check(tmp_probe)
-            # Fall back if the combination regresses, worsens a sample, or cancels out improvements.
-            if (combined_check["regressed"] or combined_check["worsened"]
-                    or combined_check["improved"] < best_single):
-                greedy = True
-                kept: list[tuple[str, dict]] = []
-                best = 0
-                for kind, single in accepted:
-                    clone_and_extend_ruleset(prev_dir, tmp_probe, _merge_atoms(kept + [(kind, single)]))
-                    c = _check(tmp_probe)
-                    if not c["regressed"] and not c["worsened"] and c["improved"] > 0 and c["improved"] >= best:
-                        kept.append((kind, single))
-                        best = c["improved"]
-                    else:
-                        why = c["regressed"] or c["worsened"] or "no_improvement"
-                        rejected.append({"kind": kind, "rule": single, "reason": f"combined_regression: {why}"})
-                accepted = kept
+        cand = dict(base)
+        if valid:
+            clone_and_extend_ruleset(prev_dir, tmp_probe, _merge_atoms(valid))
+            cand = {row["module"]: _resolved(tmp_probe, row) for row in samples}
     finally:
         if tmp_probe.exists():
             shutil.rmtree(tmp_probe)
 
-    accepted_proposal = _merge_atoms(accepted)
+    n = len(samples)
+    base_ok, cand_ok = sum(base.values()), sum(cand.values())
+    base_rate = base_ok / n if n else 0.0
+    cand_rate = cand_ok / n if n else 0.0
+    newly_resolved = sorted(m for m in cand if cand[m] and not base[m])
+    newly_broken = sorted(m for m in cand if base[m] and not cand[m])
+    accept = bool(valid) and cand_ok > base_ok
+    if valid and not accept:
+        rejected.extend({"kind": kind, "rule": single,
+                         "reason": f"resolution_not_increased: {base_ok}/{n} -> {cand_ok}/{n}"}
+                        for kind, single in valid)
+
+    accepted_proposal = _merge_atoms(valid) if accept else {}
     result = clone_and_extend_ruleset(prev_dir, candidate_dir, accepted_proposal)
     return {
         "accepted": accepted_proposal,
         "rejected": rejected,
         "summary": result["summary"],
         "added": result["added"],
-        "combined_check": combined_check,
-        "greedy_fallback": greedy,
+        "decision": "accepted" if accept else ("no_valid_rules" if not valid else "resolution_not_increased"),
+        "samples": n,
+        "resolved_before": base_ok,
+        "resolved_after": cand_ok,
+        "resolution_before": round(base_rate, 4),
+        "resolution_after": round(cand_rate, 4),
+        "newly_resolved": newly_resolved,
+        "newly_broken": newly_broken,                          # allowed, as long as the rate goes up
+        "newly_broken_previously_passing": sorted(set(newly_broken) & regression_mods),
         "prev_ruleset_breaks_passing": prev_breaks,
-        "regression_tested": len(gate_samples),
+        "regression_tested": len(regression_samples),
         "verify_calls": len(memo),
     }

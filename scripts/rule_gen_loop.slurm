@@ -7,6 +7,11 @@
 #   mkdir -p slurm_out
 #   sbatch scripts/rule_gen_loop.slurm          # finds <repo parent>/envs_0df444a.sqf automatically
 #   # Elsewhere: DATASET_SQSH=/path/to/envs_0df444a.sqf sbatch scripts/rule_gen_loop.slurm
+#   # Push every finished batch to a private Hugging Face dataset repo (needs huggingface_hub in the
+#   # container's Python and a login: `hf auth login` once, or export HF_TOKEN before sbatch):
+#   HF_REPO=<hf-user-or-org>/lean-upgrade-v4.34 sbatch scripts/rule_gen_loop.slurm
+#   # Continue a killed run (also pushes batches whose upload had not finished):
+#   sbatch scripts/rule_gen_loop.slurm -- --resume
 #
 # Progress: timestamped lines in slurm_out/slurm_<jobid>.out. Follow with:
 #   tail -f slurm_out/slurm_<jobid>.out
@@ -43,6 +48,7 @@ SECRETS="${SECRETS:-$REPO/secrets.json}"
 ELAN_DIR="${ELAN_DIR:-$SCRATCH/.elan}"                            # TODO: elan installation
 OVERLAY="${OVERLAY:-$SCRATCH/envs/overlay-15GB-500K.ext3}"
 SIF="${SIF:-/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif}"
+HF_REPO="${HF_REPO:-}"                                            # optional: Hugging Face dataset repo id (private)
 
 [ "${1:-}" = "--" ] && shift
 EXTRA_ARGS=("$@")
@@ -80,10 +86,13 @@ CMD=(
     -j "${JOBS:-${SLURM_CPUS_PER_TASK:-16}}"
     --persistent-workers "${PERSISTENT_WORKERS:-8}"
 )
+if [ -n "$HF_REPO" ]; then
+    CMD+=(--hf-repo "$HF_REPO")
+fi
 if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
     CMD+=("${EXTRA_ARGS[@]}")
 fi
-echo "Starting rule-gen-update job: step0=$STEP0_DIR sqsh=${DATASET_SQSH:-none} out=$OUT_DIR"
+echo "Starting rule-gen-update job: step0=$STEP0_DIR sqsh=${DATASET_SQSH:-none} out=$OUT_DIR hf=${HF_REPO:-off}"
 
 # The inner script is single-quoted (nothing is expanded by this shell); ELAN_DIR, REPO and the
 # command are passed as positional args so `$` or quotes inside any argument are never re-interpreted.

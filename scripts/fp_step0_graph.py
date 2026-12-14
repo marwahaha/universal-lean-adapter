@@ -313,21 +313,36 @@ def snapshot_completeness(corpus_root: Path | None, resolved_edges: int, missing
     return out
 
 
-def doubling_batches(ordered: list[str], base_size: int, max_batch_size: int | None = None) -> list[list[str]]:
-    """Partition `ordered` into batches b_1, b_2, ... with sizes base_size * 2^(i-1)."""
+def doubling_batches(ordered: list, base_size: int, max_batch_size: int | None = None,
+                     level_of=None) -> list[list]:
+    """Partition `ordered` into batches b_1, b_2, ... whose nominal size doubles every batch.
+
+    Batch i has nominal size base_size * 2^(i-1) (capped at max_batch_size). With `level_of`
+    (item -> topological depth), every batch holds items of a single level only: levels are taken
+    in increasing depth, items keep their `ordered` order within a level, and a batch's size is
+    min(items left in its level, nominal size). The doubling continues across levels.
+    Without `level_of`, batches are contiguous slices of `ordered`.
+    """
     if base_size < 1:
         raise ValueError("--batch-base-size must be >= 1")
-    batches: list[list[str]] = []
-    idx = 0
-    cap = base_size
-    n = len(ordered)
-    while idx < n:
-        end = min(n, idx + cap)
-        batches.append(ordered[idx:end])
-        idx = end
-        cap *= 2
-        if max_batch_size is not None:
-            cap = min(cap, max_batch_size)
+    if level_of is None:
+        groups = [list(ordered)]
+    else:
+        by_level: dict[int, list] = defaultdict(list)
+        for item in ordered:
+            by_level[int(level_of(item))].append(item)
+        groups = [by_level[d] for d in sorted(by_level)]
+    batches: list[list] = []
+    cap = base_size if max_batch_size is None else min(base_size, max_batch_size)
+    for group in groups:
+        idx = 0
+        while idx < len(group):
+            end = min(len(group), idx + cap)
+            batches.append(group[idx:end])
+            idx = end
+            cap *= 2
+            if max_batch_size is not None:
+                cap = min(cap, max_batch_size)
     return batches
 
 
@@ -504,7 +519,8 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
                 row["lines"] = line_counts[m]
             gfh.write(json.dumps(row) + "\n")
 
-    batches = doubling_batches(ordered, batch_base_size, max_batch_size=max_batch_size)
+    # Every batch holds modules of one topological level (depth); sizes still double batch to batch.
+    batches = doubling_batches(ordered, batch_base_size, max_batch_size=max_batch_size, level_of=depths.__getitem__)
     batch_summary = []
     if write_batches:
         bdir = out_dir / "batches"
@@ -515,6 +531,7 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
             "batch": b_idx,
             "size": len(mods),
             "targets": dict(sorted(kind_c.items())),
+            "level": depths[mods[0]] if mods else 0,
             "max_depth": max((depths[m] for m in mods), default=0),
         })
         if write_batches:
@@ -604,9 +621,11 @@ def build_step0(src: Path, out_dir: Path, targets: tuple[str, ...], *,
         "",
         "## Doubling Batch Schedule Preview",
         "",
-        "| Batch | Size | Max Depth | Targets |",
+        "Each batch holds modules of a single level (depth); the nominal size doubles every batch.",
+        "",
+        "| Batch | Level | Size | Targets |",
         "|---:|---:|---:|---|",
-        *[f"| b_{b['batch']} | {b['size']:,} | {b['max_depth']} | {b['targets']} |" for b in batch_summary[:20]],
+        *[f"| b_{b['batch']} | {b['level']} | {b['size']:,} | {b['targets']} |" for b in batch_summary[:20]],
         "",
     ]
     (out_dir / "stats.md").write_text("\n".join(md_lines), encoding="utf-8")

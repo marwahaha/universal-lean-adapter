@@ -1,0 +1,363 @@
+#!/usr/bin/env python3
+"""Publish rule-gen artifacts to a Hugging Face dataset repo: one commit per finished batch.
+
+Each batch commit contains
+  releases/<b_tag>_r_<j>/tarballs/level_<d>_*.tar.gz   migrated sources + compiled .oleans of that level (<50MB parts)
+  releases/<b_tag>_r_<j>/manifest.json
+  rulesets/r_<j>/...                                   the ruleset applied in the batch (first time it is used)
+  batches/<b_tag>/batch_summary.json, step2_logs.jsonl, llm_logs.jsonl.gz, promotion_report.json
+  README.md                                            regenerated: last applied ruleset, its hit rate, per-batch table
+
+Used automatically by rule_gen_loop.py --hf-repo (in a background thread, so uploads never block or
+abort the run), or by hand, e.g. to push batches that failed to upload:
+
+  python3 scripts/hf_push.py --repo USER/NAME --run-dir out/rule_gen_v434            # all not-yet-pushed batches
+  python3 scripts/hf_push.py --repo USER/NAME --run-dir out/rule_gen_v434 --batches b_003 --dry-run
+
+Authentication: `hf auth login` once (token cached in ~/.cache/huggingface) or HF_TOKEN in the
+environment. The token is never read from or written to this repository. Push state (pushed and
+pending batches) is kept in RUN_DIR/hf_state.json, so a run that resumes also retries pending pushes.
+"""
+import argparse
+import json
+import queue
+import sys
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from progress import log_line
+
+STATE_FILE = "hf_state.json"
+
+
+def _is_secret(path: Path) -> bool:
+    name = path.name.lower()
+    return name == "secrets.json" or name.startswith(".env") or name.endswith(".env") or "token" in name
+
+
+def _batch_tags(run_dir: Path) -> list[str]:
+    return sorted(p.parent.name for p in (run_dir / "batches").glob("b_*/batch_summary.json"))
+
+
+def _load_summaries(run_dir: Path) -> list[dict]:
+    out = []
+    for tag in _batch_tags(run_dir):
+        try:
+            out.append(json.loads((run_dir / "batches" / tag / "batch_summary.json").read_text(encoding="utf-8")))
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def _pct(num: int, den: int) -> str:
+    return f"{100 * num / den:.1f}% ({num:,}/{den:,})" if den else "n/a (no broken files)"
+
+
+def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
+    """Dataset card built from the local batch summaries (so it is always complete and in order)."""
+    sums = _load_summaries(run_dir)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    lines = [
+        "---",
+        "license: apache-2.0",
+        f"pretty_name: Formalpedia Lean upgrade {from_v} to {to_v}",
+        "tags: [lean4, mathlib, formal-mathematics, code-migration]",
+        "---",
+        "",
+        f"# Formalpedia Lean upgrade: {from_v} → {to_v}",
+        "",
+        "Batch-by-batch output of the rule-gen pipeline (`universal-lean-adapter`): Formalpedia files "
+        f"migrated from Lean {from_v} to {to_v} by induced rewrite rules plus LLM repair. Source corpus: "
+        "[Formalpedia](https://github.com/prove2me/formalpedia) (Apache-2.0); each file keeps its original "
+        "provenance header.",
+        "",
+        f"_Last updated {now}._",
+        "",
+    ]
+    if not sums:
+        lines += ["No batches published yet.", ""]
+        return "\n".join(lines) + "\n"
+
+    last = sums[-1]
+    last_rs = last.get("ruleset_used", "r_000")
+    same_rs = [b for b in sums if b.get("ruleset_used") == last_rs]
+    tot = lambda key, bs=sums: sum(int(b.get(key) or 0) for b in bs)  # noqa: E731
+    ok = tot("unchanged_ok") + tot("fixed_by_rules") + tot("fixed_by_llm")
+    lines += [
+        "## Status",
+        "",
+        f"- **Last applied ruleset: `{last_rs}`** (batch `{last['batch']}`, level {last.get('level', '?')})",
+        f"  - hit rate in `{last['batch']}`: **{_pct(int(last.get('fixed_by_rules') or 0), int(last.get('broken_new') or 0))}**",
+        f"  - hit rate over all {len(same_rs)} batch(es) it was applied to: "
+        f"{_pct(tot('fixed_by_rules', same_rs), tot('broken_new', same_rs))}",
+        f"- Batches published: {len(sums)} (levels {min(b.get('level', 0) or 0 for b in sums)}–"
+        f"{max(b.get('level', 0) or 0 for b in sums)})",
+        f"- Files migrated OK: {ok:,} (unchanged {tot('unchanged_ok'):,}, by rules {tot('fixed_by_rules'):,}, "
+        f"by LLM {tot('fixed_by_llm'):,}); failed {tot('failed'):,}; blocked {tot('blocked'):,}",
+        f"- LLM usage: {tot('llm_calls'):,} calls, {tot('total_tokens'):,} tokens, "
+        f"${sum(float(b.get('cost_usd') or 0) for b in sums):,.2f}",
+        "",
+        "**Hit rate** = files fixed by the ruleset alone ÷ files that compile under "
+        f"{from_v} but break unchanged under {to_v} (\"broken\"). Files that need no change, or that are "
+        "blocked by a failed dependency, are not counted.",
+        "",
+        "## Batches",
+        "",
+        "Each batch holds files of one topological level; batch sizes double. `level retry` batches re-run "
+        "files that failed earlier in the level, with a newer ruleset.",
+        "",
+        "| Batch | Level | Files | Ruleset | Broken | By rules | Hit rate | By LLM | Failed | Blocked | New ruleset | Cost |",
+        "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---|---:|",
+    ]
+    for b in sums:
+        hr = b.get("hit_rate")
+        step3 = b.get("step3") or {}
+        lines.append(
+            f"| `{b['batch']}`{' (level retry)' if b.get('level_retry') else ''} | {b.get('level', '')} | "
+            f"{int(b.get('total') or 0):,} | `{b.get('ruleset_used', '')}` | {int(b.get('broken_new') or 0):,} | "
+            f"{int(b.get('fixed_by_rules') or 0):,} | {'' if hr is None else f'{100 * hr:.1f}%'} | "
+            f"{int(b.get('fixed_by_llm') or 0):,} | {int(b.get('failed') or 0):,} | {int(b.get('blocked') or 0):,} | "
+            f"{'`' + step3['ruleset_id'] + '`' if step3.get('ruleset_updated') else ''} | "
+            f"${float(b.get('cost_usd') or 0):,.2f} |")
+    lines += [
+        "",
+        "## Layout",
+        "",
+        "- `releases/<batch>_r_<j>/tarballs/level_<d>_src_part_*.tar.gz`: migrated `.lean` sources of the batch "
+        "(one level), each part < 50 MB",
+        "- `releases/<batch>_r_<j>/tarballs/level_<d>_olean*.tar.gz`: their compiled `.olean` files",
+        "- `releases/<batch>_r_<j>/manifest.json`: tarball contents and checksums",
+        "- `rulesets/r_<j>/`: each ruleset, uploaded with the first batch that applied it",
+        "- `batches/<batch>/batch_summary.json`: counts, hit rate, Lean and LLM telemetry",
+        "- `batches/<batch>/step2_logs.jsonl`: one record per file (status, errors, timings)",
+        "- `batches/<batch>/llm_logs.jsonl.gz`: every fixer and rule-gen request and response",
+        "- `batches/<batch>/promotion_report.json`: A/B gate results when new rules were proposed",
+        "",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def batch_files(run_dir: Path, b_tag: str, *, include_ruleset: bool = True) -> list[tuple[str, Path]]:
+    """(path_in_repo, local_path) for everything a batch commit uploads (README excluded)."""
+    b_dir = run_dir / "batches" / b_tag
+    summary = json.loads((b_dir / "batch_summary.json").read_text(encoding="utf-8"))
+    files: list[tuple[str, Path]] = []
+    for name in ("batch_summary.json", "step2_logs.jsonl", "llm_logs.jsonl.gz", "promotion_report.json"):
+        if (b_dir / name).is_file():
+            files.append((f"batches/{b_tag}/{name}", b_dir / name))
+    rel_dir = Path(summary["release_dir"]) if summary.get("release_dir") else None
+    if rel_dir is not None and not rel_dir.is_dir():
+        rel_dir = run_dir / "releases" / rel_dir.name   # run dir moved since the batch ran
+    if rel_dir is not None and rel_dir.is_dir():
+        if (rel_dir / "manifest.json").is_file():
+            files.append((f"releases/{rel_dir.name}/manifest.json", rel_dir / "manifest.json"))
+        for tb in sorted((rel_dir / "tarballs").glob("*.tar.gz")):
+            if tb.name.startswith("ruleset_and_logs"):   # ruleset + logs are uploaded as plain files instead
+                continue
+            files.append((f"releases/{rel_dir.name}/tarballs/{tb.name}", tb))
+    rs = summary.get("ruleset_used")
+    rs_dir = run_dir / "rulesets" / rs if rs else None
+    if include_ruleset and rs_dir is not None and rs_dir.is_dir():
+        for p in sorted(rs_dir.rglob("*")):
+            if p.is_file() and "__pycache__" not in p.parts:
+                files.append((f"rulesets/{rs}/{p.relative_to(rs_dir).as_posix()}", p))
+    bad = [str(p) for _, p in files if _is_secret(p)]
+    if bad:
+        raise ValueError(f"refusing to upload secret-looking files: {bad}")
+    return files
+
+
+class HFPublisher:
+    """Commits finished batches to a Hugging Face dataset repo from a background thread."""
+
+    def __init__(self, repo_id: str, run_dir: Path, *, private: bool = True, from_v: str = "v4.33.1",
+                 to_v: str = "v4.34.0", api=None, op_factory=None, max_attempts: int = 4,
+                 retry_delay_s: float = 30.0, sleep=time.sleep):
+        self.repo_id = repo_id
+        self.run_dir = Path(run_dir)
+        self.private = private
+        self.from_v, self.to_v = from_v, to_v
+        self.api = api
+        self.op_factory = op_factory
+        self.max_attempts = max_attempts
+        self.retry_delay_s = retry_delay_s
+        self.sleep = sleep
+        self._lock = threading.Lock()
+        self._queue: queue.Queue = queue.Queue()
+        self._queued: set[str] = set()
+        self._thread: threading.Thread | None = None
+        self._stopping = False
+        self.state_path = self.run_dir / STATE_FILE
+        self.state = {"repo_id": repo_id, "pushed": [], "rulesets": [], "pending": [], "last_error": None}
+        if self.state_path.is_file():
+            old = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if old.get("repo_id") == repo_id:
+                self.state.update(old)
+
+    # -- setup ---------------------------------------------------------------------------------
+    def connect(self):
+        """Fail fast (before hours of compute) if the library, login or repo are not usable."""
+        if self.api is None:
+            try:
+                from huggingface_hub import HfApi
+            except ImportError as exc:
+                raise RuntimeError("--hf-repo needs huggingface_hub: pip install -U huggingface_hub") from exc
+            self.api = HfApi()
+        if self.op_factory is None:
+            from huggingface_hub import CommitOperationAdd
+
+            def _op(path_in_repo, src):
+                return CommitOperationAdd(path_in_repo=path_in_repo,
+                                          path_or_fileobj=str(src) if isinstance(src, Path) else src)
+            self.op_factory = _op
+        try:
+            who = self.api.whoami()
+        except Exception as exc:
+            raise RuntimeError("not logged in to Hugging Face: run `hf auth login` or set HF_TOKEN") from exc
+        self.api.create_repo(self.repo_id, repo_type="dataset", private=self.private, exist_ok=True)
+        log_line("hf_push", f"publishing to https://huggingface.co/datasets/{self.repo_id} as "
+                 f"{(who or {}).get('name', '?')} ({'private' if self.private else 'public'} if newly created)")
+
+    def start(self):
+        self.connect()
+        self._thread = threading.Thread(target=self._worker, name="hf_push", daemon=True)
+        self._thread.start()
+        for tag in list(self.state["pending"]):   # left over from an interrupted run
+            self._enqueue(tag)
+
+    # -- queueing ------------------------------------------------------------------------------
+    def _save(self):
+        tmp = self.state_path.with_suffix(".json.partial")
+        tmp.write_text(json.dumps(self.state, indent=2) + "\n", encoding="utf-8")
+        tmp.replace(self.state_path)
+
+    def _enqueue(self, b_tag: str):
+        with self._lock:
+            if b_tag in self._queued:
+                return
+            self._queued.add(b_tag)
+            if b_tag not in self.state["pending"]:
+                self.state["pending"].append(b_tag)
+                self._save()
+        self._queue.put(b_tag)
+
+    def submit(self, b_tag: str):
+        """Queue a finished batch; earlier failed pushes are retried first."""
+        with self._lock:
+            retry = [t for t in self.state["pending"] if t not in self._queued]
+        for t in retry:
+            self._enqueue(t)
+        self._enqueue(b_tag)
+
+    def finish(self, timeout: float | None = None) -> dict:
+        """Wait for queued commits (normal end of a run); give failed ones one more try."""
+        with self._lock:
+            retry = [t for t in self.state["pending"] if t not in self._queued]
+        for t in retry:
+            self._enqueue(t)
+        self._queue.put(None)
+        if self._thread is not None:
+            self._thread.join(timeout)
+        return self.status()
+
+    def stop(self):
+        """Stop after the current commit without waiting (crash path); pending batches stay recorded."""
+        self._stopping = True
+        self._queue.put(None)
+
+    def status(self) -> dict:
+        with self._lock:
+            return {"repo_id": self.repo_id, "pushed": len(self.state["pushed"]),
+                    "pending": list(self.state["pending"]), "last_error": self.state["last_error"]}
+
+    # -- pushing -------------------------------------------------------------------------------
+    def _worker(self):
+        while True:
+            tag = self._queue.get()
+            if tag is None or self._stopping:
+                return
+            try:
+                self.push_batch(tag)
+            except Exception as exc:   # logged and left pending; retried with the next batch or --resume
+                with self._lock:
+                    self.state["last_error"] = f"{tag}: {type(exc).__name__}: {exc}"[:1000]
+                    self._save()
+                log_line("hf_push", f"giving up on {tag} for now ({type(exc).__name__}: {exc}); will retry later"[:400])
+            finally:
+                with self._lock:
+                    self._queued.discard(tag)
+
+    def push_batch(self, b_tag: str):
+        with self._lock:
+            ruleset_known = set(self.state["rulesets"])
+        summary = json.loads((self.run_dir / "batches" / b_tag / "batch_summary.json").read_text(encoding="utf-8"))
+        rs = summary.get("ruleset_used")
+        files = batch_files(self.run_dir, b_tag, include_ruleset=rs not in ruleset_known)
+        readme = render_readme(self.run_dir, self.repo_id, self.from_v, self.to_v).encode("utf-8")
+        hr = summary.get("hit_rate")
+        title = (f"{b_tag}: level {summary.get('level')}, {summary.get('total', 0)} files, {rs}"
+                 f"{'' if hr is None else f', hit rate {100 * hr:.1f}%'}")
+        step3 = summary.get("step3") or {}
+        body = json.dumps({k: summary.get(k) for k in (
+            "unchanged_ok", "fixed_by_rules", "fixed_by_llm", "failed", "blocked", "broken_new", "cost_usd")}
+            | ({"promoted": step3.get("ruleset_id")} if step3.get("ruleset_updated") else {}))
+        ops = [self.op_factory(p, src) for p, src in files] + [self.op_factory("README.md", readme)]
+        for attempt in range(1, self.max_attempts + 1):
+            try:
+                self.api.create_commit(repo_id=self.repo_id, repo_type="dataset", operations=ops,
+                                       commit_message=title, commit_description=body)
+                break
+            except Exception as exc:
+                if attempt == self.max_attempts or self._stopping:
+                    raise
+                log_line("hf_push", f"{b_tag}: commit attempt {attempt} failed ({type(exc).__name__}: {exc}); retrying"[:400])
+                self.sleep(self.retry_delay_s * attempt)
+        with self._lock:
+            if b_tag in self.state["pending"]:
+                self.state["pending"].remove(b_tag)
+            if b_tag not in self.state["pushed"]:
+                self.state["pushed"].append(b_tag)
+            if rs and rs not in self.state["rulesets"] and any(p.startswith(f"rulesets/{rs}/") for p, _ in files):
+                self.state["rulesets"].append(rs)
+            self._save()
+        log_line("hf_push", f"pushed {title} ({len(files) + 1} files)")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--repo", required=True, help="Hugging Face dataset repo id, e.g. user/lean-upgrade-v4.34")
+    ap.add_argument("--run-dir", type=Path, required=True, help="rule_gen_loop.py --out directory")
+    ap.add_argument("--batches", nargs="*", help="Batch tags to push (default: every batch not yet pushed)")
+    ap.add_argument("--public", action="store_true", help="Create the repo public if it does not exist (default: private)")
+    ap.add_argument("--from", dest="from_v", default="v4.33.1")
+    ap.add_argument("--to", dest="to_v", default="v4.34.0")
+    ap.add_argument("--dry-run", action="store_true", help="List what each commit would upload; upload nothing")
+    args = ap.parse_args()
+
+    run_dir = args.run_dir.resolve()
+    pub = HFPublisher(args.repo, run_dir, private=not args.public, from_v=args.from_v, to_v=args.to_v)
+    tags = args.batches or [t for t in _batch_tags(run_dir) if t not in pub.state["pushed"]]
+    if args.dry_run:
+        known = set(pub.state["rulesets"])
+        for t in tags:
+            rs = json.loads((run_dir / "batches" / t / "batch_summary.json").read_text())["ruleset_used"]
+            files = batch_files(run_dir, t, include_ruleset=rs not in known)
+            known.add(rs)
+            size = sum(p.stat().st_size for _, p in files)
+            print(f"{t}: {len(files) + 1} files, {size / 1e6:.1f} MB")
+            for path_in_repo, p in files:
+                print(f"  {path_in_repo}  ({p.stat().st_size:,} B)")
+            print("  README.md")
+        return
+    pub.connect()
+    for t in tags:
+        pub.push_batch(t)
+    print(json.dumps(pub.status(), indent=2))
+
+
+if __name__ == "__main__":
+    main()

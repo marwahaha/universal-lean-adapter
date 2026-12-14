@@ -1,3 +1,4 @@
+import gzip
 import json
 import sys
 import tarfile
@@ -139,10 +140,13 @@ class RuleGenPipelineTests(unittest.TestCase):
                     {"module": "Solutions.Pass1", "source": "def KeepSafe := 1\n", "errors": []},
                 ],
             )
+            # Resolution goes 1/3 -> 2/3: accepted as a whole even though Pass1 now breaks.
+            self.assertEqual(ab["decision"], "accepted")
             self.assertEqual(ab["added"].get("renames"), 1)
-            self.assertEqual(ab["added"].get("custom_rules"), 1)
-            self.assertEqual(len(ab["rejected"]), 1)
-            self.assertIn("regressed", ab["rejected"][0]["reason"])
+            self.assertEqual(ab["added"].get("custom_rules"), 2)
+            self.assertEqual(ab["rejected"], [])
+            self.assertEqual((ab["resolved_before"], ab["resolved_after"]), (1, 2))
+            self.assertIn("Solutions.Pass1", ab["newly_broken"])
 
             # Applying promoted r1 fixes F2 automatically.
             rewritten, edits, _ = rule_engine.apply_ruleset("theorem f2 : True := by\n  OldTactic\n", r1, ["unknown tactic `OldTactic`"])
@@ -245,19 +249,26 @@ class RuleGenPipelineTests(unittest.TestCase):
             self.assertEqual(sorted(emitted_old), ["Definitions/D1.lean", "Definitions/D2.lean"])
             self.assertEqual(len(emitted_new), 6)
 
-            self.assertEqual(summary["batches_completed"], 2)
+            # Level-pure batches: b1 = {D1, D2} (depth 0), b2 = {S3, S4} (rest of depth 0, cap 4
+            # but only 2 left), b3 = {S1, S2} (depth 1).
+            self.assertEqual(summary["batches_completed"], 3)
             self.assertEqual(summary["final_ruleset"], "r_001")
             # Batch 1 called fixer once (D2) and rulegen once (to produce r_001).
             self.assertEqual(fixer.calls, 1)
             self.assertEqual(rulegen.calls, 1)
-            b1, b2 = summary["batches"]
+            b1, b2, b3 = summary["batches"]
+            self.assertEqual([b["level"] for b in (b1, b2, b3)], [0, 0, 1])
             self.assertEqual((b1["unchanged_ok"], b1["fixed_by_llm"]), (1, 1))
+            self.assertEqual((b1["broken_new"], b1["hit_rate"]), (1, 0.0))
             self.assertTrue(b1["step3"]["ruleset_updated"])
             self.assertGreater(b1["heartbeats"], 0)
-            # Batch 2 fixed S1 & S2 purely with r_001 -> zero LLM calls, skipped rule synthesis!
-            self.assertEqual((b2["unchanged_ok"], b2["fixed_by_rules"], b2["fixed_by_llm"]), (2, 2, 0))
-            self.assertFalse(b2["step3"]["ruleset_updated"])
-            self.assertTrue(b2["release_tarballs"]["all_under_limit"])
+            self.assertEqual((b2["unchanged_ok"], b2["fixed_by_rules"]), (2, 0))
+            self.assertIsNone(b2["hit_rate"])  # nothing broke -> hit rate undefined
+            # Batch 3 fixed S1 & S2 purely with r_001 -> zero LLM calls, skipped rule synthesis.
+            self.assertEqual((b3["unchanged_ok"], b3["fixed_by_rules"], b3["fixed_by_llm"]), (0, 2, 0))
+            self.assertEqual(b3["hit_rate"], 1.0)
+            self.assertFalse(b3["step3"]["ruleset_updated"])
+            self.assertTrue(b3["release_tarballs"]["all_under_limit"])
             self.assertTrue((out_dir / "batches" / "b_001" / "step2_logs.jsonl").is_file())
             self.assertTrue((out_dir / "rulesets" / "r_001" / "renames.jsonl").is_file())
 
@@ -397,7 +408,7 @@ class RobustnessTests(unittest.TestCase):
         self.assertFalse(cm.exception.retryable)
         self.assertEqual(sleeps, [])
 
-    def test_llm_failures_do_not_abort_run_and_deferred_files_are_drained(self):
+    def test_llm_failures_do_not_abort_run_and_level_closes_without_newer_ruleset(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src, step0_out = _chain_corpus(root)
@@ -414,23 +425,31 @@ class RobustnessTests(unittest.TestCase):
                 emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
             )
             st = _statuses(out_dir)
-            # D1 retried in b_002 and a drain batch, then gets a final llm_error status; S1 is blocked.
-            self.assertEqual(st["Definitions.D1"][-1], "llm_error")
-            self.assertEqual(st["Solutions.S1"][-1], "blocked")
-            self.assertGreaterEqual(summary["drain_batches"], 1)
+            # D1 is the only depth-0 file and no newer ruleset was promoted: its failure is final.
+            self.assertEqual(st["Definitions.D1"], ["llm_error"])
+            self.assertEqual(st["Solutions.S1"], ["blocked"])
+            self.assertEqual(summary["level_retry_batches"], 0)
             self.assertEqual(summary["final_status_counts"], {"blocked": 1, "error": 1})
-            self.assertTrue(any("rule_gen" in b["step3"].get("error", "") for b in summary["batches"]))
             self.assertEqual(summary["final_ruleset"], "r_000")
+            b1 = summary["batches"][0]
+            self.assertEqual((b1["level"], b1["broken_new"], b1["hit_rate"]), (0, 1, 0.0))
+            # Every LLM call (failed ones included) is logged.
+            with gzip.open(out_dir / "batches" / "b_001" / "llm_logs.jsonl.gz", "rt") as f:
+                kinds = [json.loads(l)["kind"] for l in f]
+            self.assertIn("fixer", kinds)
+            self.assertIn("rule_gen", kinds)
 
-    def test_deferred_files_resolved_in_drain_batch(self):
+    def test_deferred_file_retried_in_next_batch_of_same_level(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             src, step0_out = _chain_corpus(root)
+            (src / "Definitions" / "D0.lean").write_text("def d0 := 1\n")  # 2nd depth-0 file
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
             calls = {"n": 0}
 
             def flaky_fixer(_m):
                 calls["n"] += 1
-                if calls["n"] <= 2:
+                if calls["n"] == 1:
                     return _llm_resp("```lean\ndef d1 := OldApi\n```")
                 return _llm_resp("```lean\ndef d1 := NewApi\n```")
 
@@ -443,9 +462,32 @@ class RobustnessTests(unittest.TestCase):
                 emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
             )
             st = _statuses(out_dir)
-            self.assertEqual(st["Definitions.D1"], ["deferred", "deferred", "fixed_by_llm"])
-            self.assertEqual(st["Solutions.S1"], ["deferred_dep", "unchanged_ok"])
-            self.assertEqual(summary["drain_batches"], 1)
+            self.assertEqual(st["Definitions.D1"][-1], "fixed_by_llm")
+            self.assertEqual(st["Solutions.S1"][-1], "unchanged_ok")
+            self.assertEqual(summary["level_retry_batches"], 0)
+            self.assertEqual([b["level"] for b in summary["batches"]], [0, 0, 1])
+            self.assertEqual(summary["final_status_counts"], {"ok": 3})
+
+    def test_level_retry_batch_runs_only_after_newer_ruleset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root),
+                # Fixer never succeeds, but rule gen finds the rename -> r_001 is promoted.
+                fixer_client=SimpleNamespace(chat=lambda m: _llm_resp("```lean\ndef d1 := OldApi\n```")),
+                rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp('{"renames": [{"old": "OldApi", "new": "NewApi"}]}')),
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            st = _statuses(out_dir)
+            self.assertEqual(st["Definitions.D1"], ["deferred", "fixed_by_rules"])
+            self.assertEqual(st["Solutions.S1"], ["unchanged_ok"])
+            self.assertEqual(summary["level_retry_batches"], 1)
+            self.assertEqual([(b["level"], b["level_retry"]) for b in summary["batches"]],
+                             [(0, False), (0, True), (1, False)])
+            self.assertEqual(summary["final_ruleset"], "r_001")
             self.assertEqual(summary["final_status_counts"], {"ok": 2})
 
     def test_olean_emit_failure_blocks_dependents(self):
@@ -553,7 +595,9 @@ class RobustnessTests(unittest.TestCase):
                     old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
                     emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
                 )
-            self.assertEqual(len(captured), 2)
+            # b_001 promotes r_001 on the first try; in b_002 the same rename cannot raise
+            # S1's resolution, so rule gen is retried up to --max-rulegen-attempts (3) times.
+            self.assertEqual(len(captured), 4)
             self.assertEqual(captured[0]["failing_samples"][0]["source"], "def d1 := OldApi\n")
             # Batch 2: the LLM-fixed D1 (its verified fixed text) is a regression sample.
             self.assertIn({"module": "Definitions.D1", "source": "def d1 := NewApi\n",
@@ -562,34 +606,41 @@ class RobustnessTests(unittest.TestCase):
 
 
 class RuleEngineSafetyTests(unittest.TestCase):
-    def test_combined_ab_gate_falls_back_greedily(self):
+    def test_ab_gate_rejects_ruleset_that_does_not_raise_resolution(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            r0, r1 = root / "r_000", root / "r_001"
+            r0 = root / "r_000"
             rule_engine.init_ruleset(r0, mode="empty")
 
             def verify(mod, text):
                 errs = ["foo"] * text.count("Foo")
-                if mod == "F2":
-                    errs += ["bar"] * text.count("Bar")
-                if mod == "F1":
-                    errs += ["baz", "baz"] * text.count("Baz")  # Baz is badly wrong in F1's context
                 return not errs, errs
 
-            proposal = {
-                "renames": [{"old": "Foo", "new": "Bar"}],                       # A: fixes F1 alone
-                "custom_rules": [{"id": "b2c", "kind": "regex", "pattern": r"\bBar\b", "replacement": "Baz"}],  # B: fixes F2 alone
-            }
-            ab = rule_engine.ab_filter_rules(
-                r0, r1, proposal, verify_fn=verify,
-                failing_samples=[{"module": "F1", "source": "def x := Foo\n", "errors": []},
-                                 {"module": "F2", "source": "def y := Bar\n", "errors": []}],
-                regression_samples=[{"module": "P", "source": "def p := 1\n", "errors": []}],
-            )
-            self.assertTrue(ab["greedy_fallback"])
-            self.assertEqual(ab["added"].get("renames"), 1)
-            self.assertFalse(ab["added"].get("custom_rules"))
-            self.assertTrue(any(r["reason"].startswith("combined_regression") for r in ab["rejected"]))
+            fail = [{"module": "F1", "source": "def x := Foo\n", "errors": []}]
+            reg = [{"module": "P", "source": "def p := 1\n", "errors": []}]
+            # Fixes F1 but breaks P: 1/2 -> 1/2, not an increase -> rejected.
+            equal = {"renames": [{"old": "Foo", "new": "Bar"}],
+                     "custom_rules": [{"id": "p2foo", "kind": "regex", "pattern": r"\bp\b", "replacement": "Foo"}]}
+            ab = rule_engine.ab_filter_rules(r0, root / "r_eq", equal, verify_fn=verify,
+                                             failing_samples=fail, regression_samples=reg)
+            self.assertEqual(ab["decision"], "resolution_not_increased")
+            self.assertFalse(ab["added"])
+            self.assertEqual(len(ab["rejected"]), 2)
+            self.assertTrue(all(r["reason"].startswith("resolution_not_increased") for r in ab["rejected"]))
+
+            # Breaks P without fixing anything: 1/2 -> 0/2 -> rejected.
+            worse = {"custom_rules": [{"id": "p2foo", "kind": "regex", "pattern": r"\bp\b", "replacement": "Foo"}]}
+            ab = rule_engine.ab_filter_rules(r0, root / "r_worse", worse, verify_fn=verify,
+                                             failing_samples=fail, regression_samples=reg)
+            self.assertEqual(ab["decision"], "resolution_not_increased")
+            self.assertEqual((ab["resolved_before"], ab["resolved_after"]), (1, 0))
+
+            # Invalid atoms are dropped; nothing valid -> no_valid_rules.
+            bad = {"custom_rules": [{"id": "x", "kind": "regex", "pattern": "(", "replacement": ""}]}
+            ab = rule_engine.ab_filter_rules(r0, root / "r_bad", bad, verify_fn=verify,
+                                             failing_samples=fail, regression_samples=reg)
+            self.assertEqual(ab["decision"], "no_valid_rules")
+            self.assertTrue(ab["rejected"][0]["reason"].startswith("invalid"))
 
     def test_custom_fixers_are_isolated_bounded_and_accumulate(self):
         import os

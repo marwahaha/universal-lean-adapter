@@ -6,12 +6,20 @@ iterative ruleset synthesis (r_0 -> r_1 -> ... -> r_m), A/B regression gating, a
       --old-ws WS/v4.33.1 --new-ws WS/v4.34.0 --out out/rule_gen \\
       --secrets secrets.json [--init-rules empty] [--batch-base-size 100] [--resume]
 
+Every batch holds files of a single topological level (depth), so a batch never depends on itself;
+its size is min(files left in the level, nominal size), and the nominal size doubles every batch.
+A file the fixer cannot repair is retried in the next batch of the same level (up to
+--max-deferrals). When its level runs out of batches, it gets one more "level retry" batch only if a
+newer ruleset was promoted since it failed; otherwise it is final. Deeper levels therefore always see
+final statuses for their dependencies.
+
 Per-batch loop state is checkpointed to OUT/loop_state.json; `--resume` continues after the last
-completed batch. Files still deferred after the last batch are retried in extra "drain" batches
-(bounded by --max-deferrals) so every module ends with a final status.
+completed batch. With --hf-repo, every finished batch is also committed to a Hugging Face dataset
+repo (scripts/hf_push.py).
 """
 import argparse
 import concurrent.futures as cf
+import gzip
 import json
 import os
 import random
@@ -28,6 +36,8 @@ HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
+import fp_step0_graph
+import hf_push
 import lean_worker_pool
 import llm_api
 import pack_topo_tarballs
@@ -135,6 +145,24 @@ def _build_rulegen_messages(from_v: str, to_v: str, batch_idx: int,
     ]
 
 
+
+def _rulegen_feedback(ab: dict) -> str:
+    """Tell the rule-gen LLM why its last proposal was not promoted."""
+    lines = [
+        f"That ruleset was NOT accepted ({ab['decision']}). On the {ab['samples']} test files it resolved "
+        f"{ab['resolved_after']} vs {ab['resolved_before']} for the current ruleset; a ruleset is accepted only "
+        "if it resolves strictly more (breaking a few previously passing files is fine if the total goes up).",
+    ]
+    if ab.get("newly_broken"):
+        lines.append(f"Files it broke: {ab['newly_broken'][:15]}")
+    if ab.get("newly_resolved"):
+        lines.append(f"Files it fixed: {ab['newly_resolved'][:15]}")
+    invalid = [r for r in ab.get("rejected", []) if str(r.get("reason", "")).startswith("invalid")]
+    if invalid:
+        lines.append(f"Rules that could not be built: {json.dumps(invalid[:10], ensure_ascii=False)[:2000]}")
+    lines.append("Propose a revised ruleset as a single JSON object (same schema).")
+    return "\n".join(lines)
+
 def load_graph_ordered(step0_dir: Path) -> tuple[list[dict], dict[str, dict]]:
     rows = []
     by_mod = {}
@@ -150,26 +178,28 @@ def load_graph_ordered(step0_dir: Path) -> tuple[list[dict], dict[str, dict]]:
 
 def make_doubling_batches(rows: list[dict], base_size: int, max_batch_size: int | None = None,
                           max_batches: int | None = None) -> list[list[dict]]:
-    batches = []
-    idx = 0
-    cap = base_size
-    while idx < len(rows):
-        if max_batches is not None and len(batches) >= max_batches:
-            break
-        end = min(len(rows), idx + cap)
-        batches.append(rows[idx:end])
-        idx = end
-        cap *= 2
-        if max_batch_size is not None:
-            cap = min(cap, max_batch_size)
-    return batches
+    """Single-level doubling batches (same schedule as Step 0's batches/ files)."""
+    batches = fp_step0_graph.doubling_batches(rows, base_size, max_batch_size=max_batch_size,
+                                              level_of=lambda r: int(r.get("depth", 0)))
+    return batches[:max_batches] if max_batches is not None else batches
 
 
 def run_loop(args, *, fixer_client=None, rulegen_client=None,
-             old_pool=None, new_pool=None, emit_fn=None, sqsh_archive=None) -> dict:
+             old_pool=None, new_pool=None, emit_fn=None, sqsh_archive=None, hf_api=None) -> dict:
     t_loop = time.monotonic()
     out_dir: Path = args.out.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Connect to the Hub first so a missing login / library fails before any compute.
+    publisher = None
+    if getattr(args, "hf_repo", None):
+        if not getattr(args, "resume", False):
+            # Fresh run: r_000 and b_001.. are rebuilt, so forget what an earlier run in this dir pushed.
+            (out_dir / hf_push.STATE_FILE).unlink(missing_ok=True)
+        publisher = hf_push.HFPublisher(
+            args.hf_repo, out_dir, private=not getattr(args, "hf_public", False),
+            from_v=args.from_v, to_v=args.to_v, api=hf_api,
+        )
+        publisher.start()
     src_arg: Path = args.src.resolve()
     use_sqsh = sqsh_archive is not None or squashfs_reader.is_squashfs_path(src_arg)
     own_sqsh = False
@@ -235,7 +265,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     # Sources are loaded lazily at sampling time (original text, or the verified LLM fix for kind=llm).
     passing_history: list[dict] = []
     all_batch_summaries = []
-    completed = 0
+    completed = 0          # batches executed (regular + level retries) -> b_<n> numbering
+    plan_idx = 0           # next regular batch in `batches`
     current_ruleset_idx = 0
 
     if getattr(args, "resume", False) and state_path.is_file():
@@ -243,6 +274,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         if st.get("batch_params") != batch_params:
             raise ValueError(f"--resume: batch parameters changed ({st.get('batch_params')} != {batch_params})")
         completed = int(st["completed_batches"])
+        plan_idx = int(st.get("plan_idx", completed))
         current_ruleset_idx = int(st["current_ruleset_idx"])
         old_status, new_status = st["old_status"], st["new_status"]
         defer_counts, deferred_queue = st["defer_counts"], st["deferred_queue"]
@@ -281,6 +313,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         tmp.write_text(json.dumps({
             "batch_params": batch_params,
             "completed_batches": n_done,
+            "plan_idx": plan_idx,
             "current_ruleset_idx": current_ruleset_idx,
             "old_status": old_status,
             "new_status": new_status,
@@ -290,18 +323,31 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         }) + "\n", encoding="utf-8")
         tmp.replace(state_path)
 
+    def _level(rows: list[dict]) -> int | None:
+        return int(rows[0].get("depth", 0)) if rows else None
+
     b_idx = completed
+    hf_status = None
     try:
-        # Regular batches first, then "drain" batches for files still deferred after the last batch.
-        # Each deferral increments defer_counts (capped by --max-deferrals), so draining terminates.
-        while b_idx < len(batches) or deferred_queue:
-            is_drain = b_idx >= len(batches)
-            batch_rows = [] if is_drain else batches[b_idx]
+        # Each batch is one level. Deferred files (all from the level just processed) are retried in
+        # the next batch of the same level; when that level has no batches left they get a "level
+        # retry" batch (only kept when a newer ruleset exists, see the end of the batch body).
+        # defer_counts are capped by --max-deferrals, so retries terminate.
+        while plan_idx < len(batches) or deferred_queue:
+            next_level = _level(batches[plan_idx]) if plan_idx < len(batches) else None
+            is_retry = bool(deferred_queue) and next_level != _level(deferred_queue)
+            if is_retry:
+                batch_rows = []
+            else:
+                batch_rows = batches[plan_idx]
+                plan_idx += 1
             b_idx += 1
             b_tag = f"b_{b_idx:03d}"
             b_out = batches_dir / b_tag
             b_out.mkdir(parents=True, exist_ok=True)
-            log_line("rule_gen_loop", f"=== Batch {b_tag} ({len(batch_rows)} new + {len(deferred_queue)} deferred) "
+            b_level = _level(deferred_queue) if is_retry else _level(batch_rows)
+            log_line("rule_gen_loop", f"=== Batch {b_tag} level {b_level} "
+                     f"({len(batch_rows)} new + {len(deferred_queue)} retried{', level retry' if is_retry else ''}) "
                      f"using ruleset r_{current_ruleset_idx:03d} ===")
 
             # Merge any deferred items from previous batch ahead of batch_rows (keeping topo order).
@@ -326,6 +372,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             tracker.start(detail=f"ruleset=r_{current_ruleset_idx:03d} jobs={getattr(args, 'jobs', 1)}")
 
             batch_logs = []
+            llm_records = []      # full fixer / rule-gen exchanges -> b_<n>/llm_logs.jsonl.gz
             repairs_for_rulegen = []
             unresolved_for_rulegen = []
             next_deferred = []
@@ -345,7 +392,9 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 "failed": 0,
                 "llm_errors": 0,
                 "olean_emit_failed": 0,
-                "drain_pass": is_drain,
+                "level": b_level,
+                "level_retry": is_retry,
+                "broken_new": 0,
                 "lean_calls": 0,
                 "kernel_wall_s": 0.0,
                 "heartbeats": 0,
@@ -488,6 +537,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 if d_unch["ok"]:
                     _succeed(orig_text, "unchanged_ok", "unchanged")
                     return
+                with state_lock:
+                    b_stats["broken_new"] += 1   # compiles under from_v, breaks unchanged under to_v
 
                 rewritten, edits, _ = rule_engine.apply_ruleset(orig_text, current_ruleset, d_unch["errors"])
                 rec["rule_edits"] = edits
@@ -525,6 +576,9 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         rec.setdefault("llm_errors", []).append(f"{type(exc).__name__}: {exc}"[:500])
                         with state_lock:
                             b_stats["llm_errors"] += 1
+                            llm_records.append({"kind": "fixer", "module": mod, "attempt": attempt,
+                                                "ruleset": f"r_{current_ruleset_idx:03d}", "request": msgs,
+                                                "error": f"{type(exc).__name__}: {exc}"[:2000]})
                         log_line("rule_gen_loop", f"[{b_tag}] fixer LLM failed on {mod}: {type(exc).__name__}: {exc}"[:300])
                         break
                     rec["llm_calls"] += 1
@@ -533,21 +587,33 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     rec["total_tokens"] += resp["total_tokens"]
                     rec["cost_usd"] = round(rec["cost_usd"] + resp["cost_usd"], 8)
 
+                    lrec = {"kind": "fixer", "module": mod, "attempt": attempt,
+                            "ruleset": f"r_{current_ruleset_idx:03d}", "request": msgs, "response": resp["content"],
+                            **{k: resp.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens",
+                                                        "cost_usd", "latency_s")}}
+                    with state_lock:
+                        llm_records.append(lrec)
+
                     cand = llm_api.extract_lean_code(resp["content"])
                     fa = forbidden_counts(cand)
                     if any(fa[w] > fb[w] for w in fb):
                         attempt_errs = ["rejected: candidate introduced forbidden construct (sorry/admit/axiom/native_decide)"]
+                        lrec["outcome"] = "rejected_forbidden"
                         continue
                     ha = headers(cand)
                     altered = [n for n in hb_orig if ha.get(n) not in (hb_orig[n], hb_ruled.get(n))]
                     if altered:
                         attempt_errs = ["rejected: declaration header altered (statements must be preserved): "
                                         + ", ".join(altered[:5])]
+                        lrec["outcome"] = "rejected_header"
                         continue
                     d_cand = new_pool.check_detailed(mod, cand, timeout=args.timeout)
                     rec["lean_calls"] += d_cand["lean_calls"]
                     rec["kernel_wall_s"] += d_cand["kernel_wall_s"]
                     rec["heartbeats"] += d_cand["heartbeats"]
+                    lrec["outcome"] = "accepted" if d_cand["ok"] else "compile_failed"
+                    if not d_cand["ok"]:
+                        lrec["errors"] = [str(e) for e in d_cand["errors"][:5]]
                     if d_cand["ok"]:
                         rec["llm_attempt_won"] = attempt
                         fixed_by_llm = True
@@ -569,15 +635,17 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         "module": mod, "errors": attempt_errs,
                         "original": orig_text, "errors_original": d_unch["errors"],
                     })
+                    final_fail = "llm_error" if llm_failed else "failed"
                     if args.defer_failed and defer_counts.get(mod, 0) < args.max_deferrals:
                         defer_counts[mod] = defer_counts.get(mod, 0) + 1
-                        next_deferred.append(row)
+                        # Remember the ruleset it failed under: a level retry only helps with a newer one.
+                        next_deferred.append({**row, "failed_under": current_ruleset_idx, "fail_status": final_fail})
                         b_stats["deferred"] += 1
                         st_fail = "deferred"
                     else:
                         new_status[mod] = "error"
                         b_stats["failed"] += 1
-                        st_fail = "llm_error" if llm_failed else "failed"
+                        st_fail = final_fail
                 _finalize(st_fail)
 
             # Group batch work_items by topological depth and execute each level concurrently.
@@ -602,15 +670,11 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
 
             batch_logs.sort(key=lambda r: (r.get("topo_rank", 0), r["module"]))
 
-            # Write batch Step 2 logs.
-            with (b_out / "step2_logs.jsonl").open("w", encoding="utf-8") as lfh:
-                for r in batch_logs:
-                    lfh.write(json.dumps(r, ensure_ascii=False) + "\n")
-
-            deferred_queue = next_deferred
-
             # Step 3: Build ruleset r_i using rule_gen LLM ONLY if r_{i-1} failed on >=1 file in b_i.
-            step3_info = {"ruleset_updated": False, "ruleset_id": f"r_{current_ruleset_idx:03d}"}
+            # A proposal is promoted only if it raises the resolution rate of the A/B sample set (it may
+            # break some previously passing files); otherwise the LLM is asked again with feedback, up to
+            # --max-rulegen-attempts times.
+            step3_info = {"ruleset_updated": False, "ruleset_id": f"r_{current_ruleset_idx:03d}", "attempts": 0}
             if needed_llm and (repairs_for_rulegen or unresolved_for_rulegen):
                 log_line("rule_gen_loop", f"[{b_tag}] Step 3: synthesizing r_{current_ruleset_idx + 1:03d} "
                          f"(repairs={len(repairs_for_rulegen)}, unresolved={len(unresolved_for_rulegen)})")
@@ -618,45 +682,62 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 rg_msgs = _build_rulegen_messages(
                     args.from_v, args.to_v, b_idx, prev_sum, repairs_for_rulegen, unresolved_for_rulegen,
                 )
-                proposal = None
-                try:
-                    rg_resp = rulegen_client.chat(rg_msgs)
-                    b_stats["llm_calls"] += 1
-                    b_stats["prompt_tokens"] += rg_resp["prompt_tokens"]
-                    b_stats["completion_tokens"] += rg_resp["completion_tokens"]
-                    b_stats["total_tokens"] += rg_resp["total_tokens"]
-                    b_stats["cost_usd"] = round(b_stats["cost_usd"] + rg_resp["cost_usd"], 8)
-                    proposal = llm_api.extract_json_payload(rg_resp["content"])
-                except Exception as exc:  # LLM failure or unparseable JSON: skip synthesis for this batch
-                    step3_info["error"] = f"rule_gen: {type(exc).__name__}: {exc}"[:500]
-                    log_line("rule_gen_loop", f"[{b_tag}] rule synthesis skipped: {step3_info['error']}")
+                cand_ruleset_idx = current_ruleset_idx + 1
+                cand_ruleset_dir = rulesets_dir / f"r_{cand_ruleset_idx:03d}"
+                # Fixed sample set for every attempt, so resolution rates are comparable.
+                reg_entries = rng.sample(
+                    passing_history, min(len(passing_history), args.regression_sample_size),
+                ) if passing_history else []
+                reg_sample = [r for r in map(_load_regression_sample, reg_entries) if r is not None]
+                # Failing samples use the ORIGINAL (pre-r_{i-1}) text: ab_filter_rules applies each
+                # candidate ruleset to it exactly as a real run would.
+                fail_samples = [
+                    {"module": rp["module"], "source": rp["original"], "errors": rp["errors_original"]}
+                    for rp in repairs_for_rulegen
+                ] + [
+                    {"module": u["module"], "source": u["original"], "errors": u["errors_original"]}
+                    for u in unresolved_for_rulegen[:args.regression_sample_size]
+                ]
 
-                if proposal is not None:
-                    cand_ruleset_idx = current_ruleset_idx + 1
-                    cand_ruleset_dir = rulesets_dir / f"r_{cand_ruleset_idx:03d}"
+                def _ab_verify(mod, text):
+                    d = new_pool.check_detailed(mod, text, timeout=args.timeout)
+                    b_stats["lean_calls"] += d["lean_calls"]
+                    b_stats["kernel_wall_s"] = round(b_stats["kernel_wall_s"] + d["kernel_wall_s"], 3)
+                    b_stats["heartbeats"] += d["heartbeats"]
+                    return d["ok"], d["errors"]
 
-                    # Sample up to N previously passing files (incl. LLM-fixed ones) for A/B regression testing.
-                    reg_entries = rng.sample(
-                        passing_history, min(len(passing_history), args.regression_sample_size),
-                    ) if passing_history else []
-                    reg_sample = [r for r in map(_load_regression_sample, reg_entries) if r is not None]
-                    # Failing samples use the ORIGINAL (pre-r_{i-1}) text: ab_filter_rules applies each
-                    # candidate ruleset to it exactly as a real run would. Unresolved files are judged by
-                    # error-count reduction.
-                    fail_samples = [
-                        {"module": rp["module"], "source": rp["original"], "errors": rp["errors_original"]}
-                        for rp in repairs_for_rulegen
-                    ] + [
-                        {"module": u["module"], "source": u["original"], "errors": u["errors_original"]}
-                        for u in unresolved_for_rulegen[:args.regression_sample_size]
-                    ]
-
-                    def _ab_verify(mod, text):
-                        d = new_pool.check_detailed(mod, text, timeout=args.timeout)
-                        b_stats["lean_calls"] += d["lean_calls"]
-                        b_stats["kernel_wall_s"] = round(b_stats["kernel_wall_s"] + d["kernel_wall_s"], 3)
-                        b_stats["heartbeats"] += d["heartbeats"]
-                        return d["ok"], d["errors"]
+                reports = []
+                max_attempts = max(1, getattr(args, "max_rulegen_attempts", 3))
+                for rg_attempt in range(1, max_attempts + 1):
+                    step3_info["attempts"] = rg_attempt
+                    proposal = None
+                    rg_rec = {"kind": "rule_gen", "batch": b_tag, "attempt": rg_attempt,
+                              "ruleset": f"r_{current_ruleset_idx:03d}", "request": rg_msgs}
+                    llm_records.append(rg_rec)
+                    try:
+                        rg_resp = rulegen_client.chat(rg_msgs)
+                        if not isinstance(rg_resp, dict) or not isinstance(rg_resp.get("content"), str):
+                            raise ValueError(f"malformed LLM response: {type(rg_resp).__name__}")
+                        rg_rec["response"] = rg_resp["content"]
+                        rg_rec.update({k: rg_resp.get(k) for k in ("prompt_tokens", "completion_tokens",
+                                                                    "total_tokens", "cost_usd", "latency_s")})
+                        b_stats["llm_calls"] += 1
+                        b_stats["prompt_tokens"] += rg_resp["prompt_tokens"]
+                        b_stats["completion_tokens"] += rg_resp["completion_tokens"]
+                        b_stats["total_tokens"] += rg_resp["total_tokens"]
+                        b_stats["cost_usd"] = round(b_stats["cost_usd"] + rg_resp["cost_usd"], 8)
+                        proposal = llm_api.extract_json_payload(rg_resp["content"])
+                    except Exception as exc:  # LLM failure or unparseable JSON
+                        step3_info["error"] = f"rule_gen: {type(exc).__name__}: {exc}"[:500]
+                        rg_rec["error"] = step3_info["error"]
+                        log_line("rule_gen_loop", f"[{b_tag}] rule-gen attempt {rg_attempt} failed: {step3_info['error']}")
+                        if isinstance(exc, llm_api.LLMError) and not getattr(exc, "retryable", True):
+                            break     # e.g. context too long: asking again won't help
+                        continue
+                    if not isinstance(proposal, dict):
+                        step3_info["error"] = "rule_gen: proposal is not a JSON object"
+                        rg_rec["error"] = step3_info["error"]
+                        continue
 
                     try:
                         ab = rule_engine.ab_filter_rules(
@@ -664,34 +745,84 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                             verify_fn=_ab_verify, failing_samples=fail_samples, regression_samples=reg_sample,
                         )
                     except Exception as exc:
-                        ab = None
                         step3_info["error"] = f"ab_filter: {type(exc).__name__}: {exc}"[:500]
+                        rg_rec["error"] = step3_info["error"]
                         log_line("rule_gen_loop", f"[{b_tag}] A/B gate failed: {step3_info['error']}")
                         shutil.rmtree(cand_ruleset_dir, ignore_errors=True)
-                    if ab is not None:
-                        (b_out / "promotion_report.json").write_text(json.dumps(ab, indent=2) + "\n", encoding="utf-8")
-                        n_added = sum(ab["added"].values())
-                        if n_added > 0:
-                            current_ruleset = cand_ruleset_dir
-                            current_ruleset_idx = cand_ruleset_idx
-                            step3_info = {
-                                "ruleset_updated": True,
-                                "ruleset_id": f"r_{current_ruleset_idx:03d}",
-                                "added": ab["added"],
-                                "rejected": len(ab["rejected"]),
-                                "regression_tested": len(reg_sample),
-                                "greedy_fallback": ab.get("greedy_fallback", False),
-                            }
-                            log_line("rule_gen_loop", f"[{b_tag}] promoted {step3_info['ruleset_id']} "
-                                     f"(added={ab['added']}, rejected={len(ab['rejected'])})")
-                        else:
-                            shutil.rmtree(cand_ruleset_dir, ignore_errors=True)
-                            step3_info["rejected"] = len(ab["rejected"])
-                            log_line("rule_gen_loop", f"[{b_tag}] no new rules survived A/B gate; keeping r_{current_ruleset_idx:03d}")
-                        if ab.get("prev_ruleset_breaks_passing"):
-                            step3_info["prev_ruleset_breaks_passing"] = ab["prev_ruleset_breaks_passing"]
+                        break
+                    ab["attempt"] = rg_attempt
+                    reports.append(ab)
+                    rg_rec["gate"] = {k: ab[k] for k in ("decision", "resolution_before", "resolution_after",
+                                                          "newly_resolved", "newly_broken")}
+                    if ab.get("prev_ruleset_breaks_passing"):
+                        step3_info["prev_ruleset_breaks_passing"] = ab["prev_ruleset_breaks_passing"]
+                    if ab["decision"] == "accepted" and sum(ab["added"].values()) > 0:
+                        current_ruleset = cand_ruleset_dir
+                        current_ruleset_idx = cand_ruleset_idx
+                        step3_info.update({
+                            "ruleset_updated": True,
+                            "ruleset_id": f"r_{current_ruleset_idx:03d}",
+                            "added": ab["added"],
+                            "resolution_before": ab["resolution_before"],
+                            "resolution_after": ab["resolution_after"],
+                            "newly_broken": len(ab["newly_broken"]),
+                            "regression_tested": len(reg_sample),
+                        })
+                        step3_info.pop("error", None)
+                        log_line("rule_gen_loop", f"[{b_tag}] promoted {step3_info['ruleset_id']} on attempt "
+                                 f"{rg_attempt}: resolution {ab['resolved_before']}/{ab['samples']} -> "
+                                 f"{ab['resolved_after']}/{ab['samples']} (newly broken: {len(ab['newly_broken'])})")
+                        break
+                    shutil.rmtree(cand_ruleset_dir, ignore_errors=True)
+                    log_line("rule_gen_loop", f"[{b_tag}] attempt {rg_attempt} rejected ({ab['decision']}): "
+                             f"resolution {ab['resolved_before']}/{ab['samples']} -> "
+                             f"{ab['resolved_after']}/{ab['samples']}")
+                    # Ask again, telling the LLM what its last proposal did.
+                    rg_msgs = rg_msgs + [
+                        {"role": "assistant", "content": rg_resp["content"]},
+                        {"role": "user", "content": _rulegen_feedback(ab)},
+                    ]
+                if reports:
+                    (b_out / "promotion_report.json").write_text(
+                        json.dumps({"attempts": reports}, indent=2) + "\n", encoding="utf-8")
+                if not step3_info["ruleset_updated"]:
+                    log_line("rule_gen_loop", f"[{b_tag}] no ruleset raised resolution after "
+                             f"{step3_info['attempts']} attempt(s); keeping r_{current_ruleset_idx:03d}")
             else:
                 log_line("rule_gen_loop", f"[{b_tag}] r_{current_ruleset_idx:03d} handled all eligible files; skipping rule synthesis")
+
+            # Deferred files: keep them for the next batch of this level, or for a level retry batch if a
+            # newer ruleset now exists than the one they failed under; otherwise their failure is final.
+            next_same_level = plan_idx < len(batches) and _level(batches[plan_idx]) == b_level
+            rec_by_mod = {r["module"]: r for r in batch_logs}
+            deferred_queue = []
+            for item in next_deferred:
+                if next_same_level or current_ruleset_idx > int(item.get("failed_under", current_ruleset_idx)):
+                    deferred_queue.append(item)
+                    continue
+                mod = item["module"]
+                new_status[mod] = "error"
+                b_stats["deferred"] -= 1
+                b_stats["failed"] += 1
+                rec = rec_by_mod.get(mod)
+                if rec is not None:
+                    rec["status"] = item.get("fail_status", "failed")
+                    rec["final_reason"] = "level_closed_without_newer_ruleset"
+            if deferred_queue and not next_same_level:
+                log_line("rule_gen_loop", f"[{b_tag}] level {b_level} done; {len(deferred_queue)} file(s) get a "
+                         f"level retry with r_{current_ruleset_idx:03d}")
+
+            with (b_out / "step2_logs.jsonl").open("w", encoding="utf-8") as lfh:
+                for r in batch_logs:
+                    lfh.write(json.dumps(r, ensure_ascii=False) + "\n")
+            with gzip.open(b_out / "llm_logs.jsonl.gz", "wt", encoding="utf-8") as lfh:
+                for r in llm_records:
+                    lfh.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+            # Hit rate of the ruleset applied in this batch: share of files that broke under to_v and
+            # were fixed by the rules alone (no LLM).
+            b_stats["hit_rate"] = (round(b_stats["fixed_by_rules"] / b_stats["broken_new"], 4)
+                                   if b_stats["broken_new"] else None)
 
             # Package <50MB topo-level release tarballs (ruleset + logs + migrated sources + .oleans).
             rel_txt_set = {r["path"] for r in batch_logs if new_status.get(r["module"]) == "ok"}
@@ -718,7 +849,16 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             (b_out / "batch_summary.json").write_text(json.dumps(b_stats, indent=2) + "\n", encoding="utf-8")
             all_batch_summaries.append(b_stats)
             _save_state(b_idx)
+            if publisher is not None:
+                publisher.submit(b_tag)   # background commit; never blocks or aborts the loop
+    except BaseException:
+        if publisher is not None:
+            publisher.stop()              # don't wait for uploads on a crash; pending ones retry on --resume
+            publisher = None
+        raise
     finally:
+        if publisher is not None:
+            hf_status = publisher.finish()   # normal end: wait for queued commits
         if own_pools:
             old_pool.close()
             new_pool.close()
@@ -731,10 +871,11 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         "init_rules": args.init_rules,
         "final_ruleset": f"r_{current_ruleset_idx:03d}",
         "batches_completed": len(all_batch_summaries),
-        "drain_batches": sum(1 for b in all_batch_summaries if b.get("drain_pass")),
+        "level_retry_batches": sum(1 for b in all_batch_summaries if b.get("level_retry")),
         "resumed_after_batch": completed,
         "final_status_counts": dict(sorted(_count_values(new_status).items())),
         "wall_seconds": round(time.monotonic() - t_loop, 3),
+        "hf_push": hf_status,
         "batches": all_batch_summaries,
     }
     (out_dir / "run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n", encoding="utf-8")
@@ -770,6 +911,8 @@ def main():
     ap.add_argument("--defer-failed", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--max-deferrals", type=int, default=2)
     ap.add_argument("--regression-sample-size", type=int, default=50)
+    ap.add_argument("--max-rulegen-attempts", type=int, default=3,
+                    help="Ask the rule-gen LLM again (with feedback) when its ruleset does not raise the resolution rate")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="Parallel workers per topological depth level")
     ap.add_argument("--persistent-workers", type=int, default=8)
     ap.add_argument("--emit-all-old-oleans", action="store_true",
@@ -782,6 +925,10 @@ def main():
     ap.add_argument("--resume", action="store_true",
                     help="Continue after the last completed batch recorded in OUT/loop_state.json "
                          "instead of re-initializing r_000")
+    ap.add_argument("--hf-repo", help="Hugging Face dataset repo (user/name). After every batch, commit its release "
+                                      "tarballs, the ruleset it used, its logs and an updated README (scripts/hf_push.py)")
+    ap.add_argument("--hf-public", action="store_true",
+                    help="Create the --hf-repo dataset as public if it does not exist (default: private)")
     args = ap.parse_args()
     summary = run_loop(args)
     print(json.dumps(summary, indent=2))
