@@ -124,6 +124,7 @@ PYTHONPATH=. python3 -m unittest discover -s tests
 | Path | What |
 |---|---|
 | `scripts/fp_step0_graph.py`, `fp_step0_graph.slurm` | Step 0: scan Formalpedia (dir or `.sqsh`), build dependency graph, topo sort, stats, and doubling batches |
+| `notebooks/step0_analysis.ipynb` | Explore Step 0 output: depth/parallelism profile, hubs and blast radius, Mathlib import sets, missing deps/cycles, batch validation, per-module neighbourhood (`pip install pandas matplotlib networkx`) |
 | `scripts/rule_gen_loop.py`, `rule_gen_loop.slurm` | Steps 1–3: parallel depth-layered `v4.33.1` compile, `v4.34.0` rules + LLM repair, rule synthesis, A/B gating, releases |
 | `scripts/rule_engine.py` | Manage rulesets $r_i$ (`empty`/`auto`/`full`), apply JSONL + regex/error-regex + `custom_fixers.py`, A/B regression filter |
 | `scripts/llm_api.py`, `secrets.example.json` | OpenAI-compatible API client for `OpenMath` / `nrp.ai` reading gitignored `secrets.json` with token/cost tracking |

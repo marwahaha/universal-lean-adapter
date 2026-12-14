@@ -15,7 +15,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-SQSH_SUFFIXES = (".sqsh", ".squashfs", ".sfs")
+SQSH_SUFFIXES = (".sqsh", ".sqf", ".squashfs", ".sfs")
 DEFAULT_TARGETS = ("Definitions", "Theorems", "Solutions")
 PREFIX_CANDIDATES = ("0df444a", "envs/0df444a")
 
@@ -29,6 +29,20 @@ def resolve_corpus_dir(root: Path, targets: tuple[str, ...] = ("Definitions", "T
     for cand in (root, root / "0df444a", root / "envs" / "0df444a"):
         if any((cand / t).is_dir() for t in targets):
             return cand
+    # Generic fallback (e.g. envs_0df444a/, formalpedia/envs/0df444a/): shallowest dir (<= 3 levels) holding a target.
+    level = [root]
+    for _ in range(3):
+        nxt = []
+        for d in level:
+            try:
+                subs = sorted(c for c in d.iterdir() if c.is_dir() and not c.name.startswith("."))
+            except OSError:
+                continue
+            for c in subs:
+                if any((c / t).is_dir() for t in targets):
+                    return c
+            nxt.extend(subs)
+        level = nxt
     return root
 
 
@@ -140,6 +154,16 @@ class SquashFSArchive:
             if any(p.startswith(pre) and p[len(pre):].split("/", 1)[0] in targets for p, _ in raw_entries):
                 self.prefix = cand
                 return
+        # Generic fallback (e.g. envs_0df444a/): the shortest wrapper whose child is a target dir.
+        found = set()
+        for p, _ in raw_entries:
+            parts = p.split("/")
+            for i in range(1, min(len(parts) - 1, 4)):
+                if parts[i] in targets:
+                    found.add("/".join(parts[:i]))
+                    break
+        if found:
+            self.prefix = min(found, key=lambda c: (c.count("/"), c))
 
     def _ensure_prefix(self, raw_entries: list[tuple[str, int]] | None = None,
                        targets: tuple[str, ...] | None = None):

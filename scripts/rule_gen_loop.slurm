@@ -6,7 +6,7 @@
 # Usage (from repository root):
 #   mkdir -p slurm_out
 #   # With 0df444a SquashFS dataset mounted read-only (zero unpacking):
-#   DATASET_SQSH=/scratch/.../0df444a.sqsh sbatch scripts/rule_gen_loop.slurm
+#   DATASET_SQSH=/path/to/envs_0df444a.sqf sbatch scripts/rule_gen_loop.slurm
 #
 # Progress: timestamped lines in slurm_out/slurm_<jobid>.out. Follow with:
 #   tail -f slurm_out/slurm_<jobid>.out
@@ -24,9 +24,15 @@
 
 set -euo pipefail
 
-REPO="${REPO:-$SCRATCH/universal-lean-adapter}"                   # TODO: repo root on cluster
+# Repo root: the submit dir when sbatch is run from the repo root, else $SCRATCH/universal-lean-adapter.
+if [ -z "${REPO:-}" ] && [ -f "${SLURM_SUBMIT_DIR:-}/scripts/fp_step0_graph.py" ]; then REPO="$SLURM_SUBMIT_DIR"; fi
+REPO="${REPO:-$SCRATCH/universal-lean-adapter}"
 STEP0_DIR="${STEP0_DIR:-$REPO/out/step0_fp}"
-DATASET_SQSH="${DATASET_SQSH:-}"                                  # TODO: set to /path/to/0df444a.sqsh
+# Formalpedia SquashFS image; defaults to envs_0df444a.sqf one level above the repo when present.
+DATASET_SQSH="${DATASET_SQSH:-}"
+if [ -z "$DATASET_SQSH" ] && [ -f "$(dirname "$REPO")/envs_0df444a.sqf" ]; then
+    DATASET_SQSH="$(dirname "$REPO")/envs_0df444a.sqf"
+fi
 SQSH_SUBDIR="${SQSH_SUBDIR:-}"                                    # optional subdir inside .sqsh (auto-detected if empty)
 SRC_CORPUS="${SRC_CORPUS:-$SCRATCH/formalpedia/envs/0df444a}"     # fallback if DATASET_SQSH is unset
 ENVS_ROOT="${ENVS_ROOT:-$SCRATCH/lean-envs}"                      # TODO: Lake workspaces root

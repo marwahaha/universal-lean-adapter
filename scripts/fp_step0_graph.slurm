@@ -6,7 +6,7 @@
 # Usage (from repository root):
 #   mkdir -p slurm_out
 #   # Option A: mount the 0df444a SquashFS dataset inside Singularity (zero unpacking):
-#   DATASET_SQSH=/scratch/.../0df444a.sqsh sbatch scripts/fp_step0_graph.slurm
+#   DATASET_SQSH=/path/to/envs_0df444a.sqf sbatch scripts/fp_step0_graph.slurm
 #   # Option B: pass a .sqsh path or directory directly:
 #   sbatch scripts/fp_step0_graph.slurm /path/to/0df444a.sqsh
 #
@@ -26,8 +26,14 @@
 
 set -euo pipefail
 
-REPO="${REPO:-$SCRATCH/universal-lean-adapter}"                   # TODO: repo root on cluster
-DATASET_SQSH="${DATASET_SQSH:-}"                                  # TODO: set to /path/to/0df444a.sqsh to mount read-only
+# Repo root: the submit dir when sbatch is run from the repo root, else $SCRATCH/universal-lean-adapter.
+if [ -z "${REPO:-}" ] && [ -f "${SLURM_SUBMIT_DIR:-}/scripts/fp_step0_graph.py" ]; then REPO="$SLURM_SUBMIT_DIR"; fi
+REPO="${REPO:-$SCRATCH/universal-lean-adapter}"
+# Formalpedia SquashFS image; defaults to envs_0df444a.sqf one level above the repo when present.
+DATASET_SQSH="${DATASET_SQSH:-}"
+if [ -z "$DATASET_SQSH" ] && [ -f "$(dirname "$REPO")/envs_0df444a.sqf" ]; then
+    DATASET_SQSH="$(dirname "$REPO")/envs_0df444a.sqf"
+fi
 SQSH_SUBDIR="${SQSH_SUBDIR:-}"                                    # optional subdir inside .sqsh (auto-detected if empty)
 DEFAULT_SRC="${DEFAULT_SRC:-$SCRATCH/formalpedia/envs/0df444a}"   # fallback unpacked path if DATASET_SQSH is unset
 OUT_DIR="${OUT_DIR:-$REPO/out/step0_fp}"
