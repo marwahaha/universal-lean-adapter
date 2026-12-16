@@ -69,9 +69,12 @@ def resolve_lean_env(ws: Path, extra_lean_path: str = "", *, read_only_workspace
 # Lean's error when a process goes over its `-M` memory cap.
 MEMORY_LIMIT_MSG = "excessive memory consumption"
 # `-M` is checked against the worker's resident memory, which includes the mapped .oleans of every cached
-# import environment. A worker past this share of its cap is restarted before its next file, so a file is
-# not failed because of what earlier files loaded.
-RECYCLE_FRACTION = 0.6
+# import environment. Before a file, a worker is restarted if it is past this share of its cap: a lower
+# share when the file needs a different import header (a second environment would be loaded), a higher
+# one when the loaded environment is reused. So files are not failed for what earlier files loaded, and
+# a worker is not restarted (re-importing Mathlib) for every file.
+RECYCLE_NEW_HEADER = 0.5
+RECYCLE_SAME_HEADER = 0.85
 
 
 def _rss_mb(pid: int) -> float | None:
@@ -168,6 +171,12 @@ class _WorkerSlot:
     def check_detailed(self, module: str, text: str, header_key: str, *,
                        timeout: float = 900, reset_cache: bool = False, olean: str | None = None) -> dict:
         with self.lock:
+            if self.memory_mb and self._served and self._proc is not None and self._proc.poll() is None:
+                rss = _rss_mb(self._proc.pid)
+                share = RECYCLE_SAME_HEADER if header_key == self.last_header else RECYCLE_NEW_HEADER
+                if rss is not None and rss > share * self.memory_mb:
+                    self.recycled += 1
+                    self._kill()
             fresh = self._proc is None or self._proc.poll() is not None or self._served == 0
             d = self._request(module, text, header_key, timeout=timeout, reset_cache=reset_cache, olean=olean)
             if self.memory_mb and not fresh and _hit_memory_cap(d):
@@ -179,11 +188,6 @@ class _WorkerSlot:
                 d2["kernel_wall_s"] = round(d2["kernel_wall_s"] + d["kernel_wall_s"], 3)
                 d2["memory_retry"] = True
                 d = d2
-            if self.memory_mb and self._proc is not None:
-                rss = _rss_mb(self._proc.pid)
-                if rss is not None and rss > RECYCLE_FRACTION * self.memory_mb:
-                    self.recycled += 1
-                    self._kill()
             return d
 
     def _request(self, module: str, text: str, header_key: str, *,

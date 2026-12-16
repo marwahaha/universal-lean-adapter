@@ -145,9 +145,12 @@ def load_bucket(run_dir: Path) -> list[dict]:
 
 class Sources:
     def __init__(self, src: Path, prefix: str = ""):
-        self.src = Path(src)
+        self.src = Path(src).resolve()
         self.arch = (squashfs_reader.SquashFSArchive(self.src, prefix=prefix)
                      if squashfs_reader.is_squashfs_path(self.src) else None)
+        if self.arch is None:
+            # same lookup as the streamer: the corpus may sit in a subdirectory of the mounted image
+            self.src = squashfs_reader.resolve_corpus_dir(self.src)
 
     def read(self, rel: str) -> str:
         return self.arch.read_text(rel) if self.arch else (self.src / rel).read_text(encoding="utf-8")
@@ -375,12 +378,18 @@ class Lab:
     def run_bucket(self, recs: list[dict]) -> dict:
         a = self.args
         b_name = f"bucket_{self.state['buckets'] + 1:03d}"
-        files = []
+        files, unreadable = [], []
         for r in recs:
             try:
                 files.append(LabFile(r, self.sources.read(r["path"])))
             except (OSError, KeyError, UnicodeDecodeError) as exc:
+                unreadable.append(r["module"])
                 log_line("rule_lab", f"[{b_name}] cannot read {r.get('path')}: {exc}")
+        if not files:
+            raise RuntimeError(f"none of the {len(recs)} files of the bucket can be read from {self.sources.src}; "
+                               "check --src (it must be the streamer's --src)")
+        # Unreadable files stay taken (retrying would fail the same way); they are listed in the state.
+        self.state.setdefault("unreadable", []).extend(unreadable)
         ev0 = evaluate(files, self.current, self.checker)     # the files under the lab's current rules
         adopt(files, ev0)
         start_ok = sum(f.ok for f in files)

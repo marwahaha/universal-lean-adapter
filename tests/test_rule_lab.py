@@ -92,6 +92,29 @@ class RuleLabTest(unittest.TestCase):
             # The bucket is taken: nothing left to do.
             self.assertEqual(rule_lab.Lab(args, pool=pool, client=ScriptedLLM([])).run(), [])
 
+    def test_sources_inside_a_mounted_image_subdirectory_and_unreadable_buckets(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            run, args = _lab_setup(root)
+            # As in the Slurm job: --src is the image mount, the corpus sits in envs/<commit>/.
+            mount = root / "mount"
+            corpus = mount / "envs" / "0df444a" / "Definitions"
+            corpus.mkdir(parents=True)
+            (corpus / "A.lean").write_text("def a := OldApi\n")
+            errs = ["1:9: unknown identifier `OldApi`"]
+            (run / "broken.jsonl").write_text(json.dumps({"module": "Definitions.A", "path": "Definitions/A.lean",
+                                                          "errors": errs, "errors_original": errs}) + "\n")
+            args.src, args.bucket_size = mount, 1
+            llm = ScriptedLLM(['{"renames": [{"old": "OldApi", "new": "NewApi"}]}'])
+            done = rule_lab.Lab(args, pool=LabPool(), client=llm).run()
+            self.assertEqual(done[0]["compiled_after"], 1)
+            # A bucket none of whose files can be read stops the lab instead of being dropped silently.
+            with (run / "broken.jsonl").open("a") as fh:
+                fh.write(json.dumps({"module": "Definitions.Gone", "path": "Definitions/Gone.lean",
+                                     "errors": errs}) + "\n")
+            with self.assertRaises(RuntimeError):
+                rule_lab.Lab(args, pool=LabPool(), client=ScriptedLLM([])).run()
+
     def test_smaller_bucket_waits_unless_flushed(self):
         with tempfile.TemporaryDirectory() as td:
             run, args = _lab_setup(Path(td))

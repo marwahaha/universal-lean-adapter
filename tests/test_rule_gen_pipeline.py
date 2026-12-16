@@ -522,9 +522,17 @@ class RobustnessTests(unittest.TestCase):
             self.assertEqual(rule_gen_loop._infra_failure(pool.check_detailed("M", "x")), "memory_limit")
         with patch.object(slot, "_request", side_effect=fake_request), \
                 patch.object(lean_worker_pool, "_rss_mb", return_value=7000.0):
+            slot._proc, slot._served = fake_proc(), 1
+            pid_before = slot._proc
+            # 7000 MB with the same imports (< 85% of 10000): the worker and its environment are kept.
+            slot.last_header = "same"
             replies[:] = [ok]
-            pool.check_detailed("M", "x")              # 7000 MB > 60% of 10000: restarted afterwards
-            self.assertIsNone(slot._proc)
+            slot.check_detailed("M", "x", "same")
+            self.assertIs(slot._proc, pid_before)
+            # Different imports at 7000 MB (> 50%): restarted before the file, which then runs fresh.
+            replies[:] = [ok]
+            slot.check_detailed("M", "x", "other")
+            self.assertIsNot(slot._proc, pid_before)
         self.assertEqual(pool.memory_stats(), {"worker_recycles": 1, "memory_retries": 1})
 
     def test_fixer_search_replace_edits_and_truncated_replies(self):
