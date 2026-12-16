@@ -316,6 +316,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         log_line("rule_gen_loop", f"--resume: no {state_path.name}; starting at b_001 with existing r_000")
     else:
         rule_engine.init_ruleset(r0_dir, mode=args.init_rules, from_v=args.from_v, to_v=args.to_v)
+        (out_dir / GRAPH_STATUS).unlink(missing_ok=True)      # from an earlier run in this OUT
     current_ruleset = rulesets_dir / f"r_{current_ruleset_idx:03d}"
     if not current_ruleset.is_dir():
         raise FileNotFoundError(f"ruleset {current_ruleset} missing")
@@ -1040,6 +1041,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             }
             (b_out / "batch_summary.json").write_text(json.dumps(b_stats, indent=2) + "\n", encoding="utf-8")
             all_batch_summaries.append(b_stats)
+            update_graph_status(out_dir, batch_logs, by_mod, old_status, new_status)
             _save_state(b_idx)
             if publisher is not None:
                 publisher.submit(b_tag)   # background commit; never blocks or aborts the loop
@@ -1073,6 +1075,53 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     }
     (out_dir / "run_summary.json").write_text(json.dumps(run_summary, indent=2) + "\n", encoding="utf-8")
     return run_summary
+
+
+GRAPH_STATUS = "graph_status.jsonl.gz"
+_FIXED_BY = {"fixed_by_rules": "rules", "fixed_by_llm": "llm"}
+
+
+def update_graph_status(out_dir: Path, batch_logs: list[dict], by_mod: dict, old_status: dict,
+                        new_status: dict) -> int:
+    """Merge a finished batch into OUT/graph_status.jsonl.gz: the Step 0 graph rows of every file
+    processed so far, each with what the upgrade did to it. A file seen again (deferred, level retry)
+    is replaced by its latest record. Streams the previous file, so memory is bounded by the batch.
+
+    Per line: module, path, depth, topo_rank, deps, mathlib_imports (from graph.jsonl), and
+      status       last detailed outcome (unchanged_ok, fixed_by_rules, fixed_by_llm, deferred, source_error, ...)
+      new_status   final state under the target version: ok / error / blocked / olean_emit_failed,
+                   null while the file is still deferred
+      old_status   state under the source version: ok / error / null (not needed: --old-check lazy)
+      changed      the published file differs from the original (fixed by rules or by the LLM)
+      fixed_by     "rules" / "llm" / null
+      batch, ruleset, llm_calls, rule_edits (count)
+    Returns the number of files in the file."""
+    path = out_dir / GRAPH_STATUS
+    tmp = path.with_name(path.name + ".partial")
+    fresh = {r["module"]: r for r in batch_logs}
+    n = 0
+    with gzip.open(tmp, "wt", encoding="utf-8") as out:
+        if path.is_file():
+            with gzip.open(path, "rt", encoding="utf-8") as fh:
+                for line in fh:
+                    if json.loads(line)["module"] not in fresh:
+                        out.write(line)
+                        n += 1
+        for mod, r in fresh.items():
+            row = by_mod.get(mod) or {}
+            status = r.get("status")
+            out.write(json.dumps({
+                "module": mod, "path": r.get("path"),
+                "depth": row.get("depth", r.get("depth")), "topo_rank": row.get("topo_rank", r.get("topo_rank")),
+                "deps": list(row.get("deps", ())), "mathlib_imports": list(row.get("mathlib_imports", ())),
+                "status": status, "new_status": new_status.get(mod), "old_status": old_status.get(mod),
+                "changed": status in _FIXED_BY, "fixed_by": _FIXED_BY.get(status),
+                "batch": r.get("batch"), "ruleset": r.get("ruleset"),
+                "llm_calls": r.get("llm_calls", 0), "rule_edits": len(r.get("rule_edits") or []),
+            }, ensure_ascii=False) + "\n")
+            n += 1
+    tmp.replace(path)
+    return n
 
 
 RULEGEN_POOL_CAP = 100      # max carried-over repairs (and unresolved files) waiting for Step 3

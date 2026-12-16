@@ -100,6 +100,20 @@ class HFPushTests(unittest.TestCase):
             self.assertFalse(any(p.startswith("rulesets/") for p in c3["files"]))
             self.assertIn("batches/b_001/promotion_report.json", c1["files"])
 
+            # graph_status.jsonl.gz: every commit carries the cumulative per-file status.
+            self.assertTrue(all("graph_status.jsonl.gz" in c["files"] for c in api.commits))
+            import gzip
+            import json
+            with gzip.open(out_dir / "graph_status.jsonl.gz", "rt") as fh:
+                gs = {r["module"]: r for r in map(json.loads, fh)}
+            self.assertEqual(set(gs), {"Definitions.D1", "Solutions.S1"})      # one line per file
+            d1, s1 = gs["Definitions.D1"], gs["Solutions.S1"]
+            # D1: deferred in b_001, replaced by its b_002 record (fixed by the promoted r_001).
+            self.assertEqual((d1["batch"], d1["status"], d1["new_status"], d1["changed"], d1["fixed_by"],
+                              d1["ruleset"]), ("b_002", "fixed_by_rules", "ok", True, "rules", "r_001"))
+            self.assertEqual((s1["status"], s1["changed"], s1["fixed_by"], s1["deps"]),
+                             ("unchanged_ok", False, None, ["Definitions.D1"]))
+
             readme = c3["files"]["README.md"].decode()
             self.assertIn("r_001", readme)
             self.assertIn("100.0%", readme)  # r_001 fixed D1 in the level-retry batch

@@ -9,7 +9,7 @@ import re
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -60,6 +60,11 @@ class EndpointConfig:
     timeout_s: float = 180.0
     price_per_1m_prompt: float = 0.0
     price_per_1m_completion: float = 0.0
+    # "low" / "medium" / "high" / ...: how much a reasoning model thinks before answering (sent as
+    # `reasoning_effort`; accepted values depend on the model). None = the provider's default.
+    reasoning_effort: str | None = None
+    # Other provider-specific request fields, merged into the request as-is.
+    extra_body: dict = field(default_factory=dict)
 
 
 def _is_timeout(exc: BaseException) -> bool:
@@ -104,6 +109,8 @@ def load_endpoint(secrets_path: Path | None, profile: str) -> EndpointConfig:
         timeout_s=float(cfg.get("timeout_s", 180.0)),
         price_per_1m_prompt=float(cfg.get("price_per_1m_prompt", 0.0)),
         price_per_1m_completion=float(cfg.get("price_per_1m_completion", 0.0)),
+        reasoning_effort=cfg.get("reasoning_effort") or None,
+        extra_body=dict(cfg.get("extra_body") or {}),
     )
 
 
@@ -126,12 +133,16 @@ class LLMClient:
     def chat(self, messages: list[dict], *, temperature: float | None = None,
              max_tokens: int | None = None) -> dict:
         """POST a chat completion. Raises LLMError after retries or on a non-retryable HTTP 4xx."""
-        payload = json.dumps({
+        req = {
             "model": self.config.model,
             "messages": messages,
             "temperature": self.config.temperature if temperature is None else temperature,
             "max_tokens": self.config.max_tokens if max_tokens is None else max_tokens,
-        }).encode("utf-8")
+        }
+        if self.config.reasoning_effort:
+            req["reasoning_effort"] = self.config.reasoning_effort
+        req.update(self.config.extra_body)
+        payload = json.dumps(req).encode("utf-8")
 
         headers = {
             "Content-Type": "application/json",

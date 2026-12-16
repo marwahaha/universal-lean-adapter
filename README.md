@@ -86,7 +86,7 @@ pip install -U huggingface_hub     # in the Python the loop runs with (the conta
 hf auth login                      # once; or export HF_TOKEN=... (never put it in secrets.json)
 HF_REPO=<user-or-org>/lean-upgrade-v4.34 sbatch scripts/rule_gen_loop.slurm
 ```
-After each batch one commit lands with: that level's source + `.olean` tarballs (`releases/b_<i>_r_<j>/`), the batch's `batch_summary.json`, `step2_logs.jsonl`, `llm_logs.jsonl.gz` (every fixer and rule-gen request/response with tokens, cost and outcome) and `promotion_report.json`, the ruleset the batch used (`rulesets/r_<j>/`, uploaded once), and a regenerated `README.md` naming the last applied ruleset and its hit rate. Uploads run in a background thread: a Hub outage never stops the loop; unfinished pushes are retried before the next batch, at the end of the run, and by `--resume` (state in `OUT/hf_state.json`). To push an existing run by hand: `python3 scripts/hf_push.py --repo <id> --run-dir out/rule_gen_v434 [--dry-run]`.
+After each batch one commit lands with: that level's source + `.olean` tarballs (`releases/b_<i>_r_<j>/`), the batch's `batch_summary.json`, `step2_logs.jsonl`, `llm_logs.jsonl.gz` (every fixer and rule-gen request/response with tokens, cost and outcome) and `promotion_report.json`, the ruleset the batch used (`rulesets/r_<j>/`, uploaded once), the cumulative `graph_status.jsonl.gz` (see below), and a regenerated `README.md` naming the last applied ruleset and its hit rate. Uploads run in a background thread: a Hub outage never stops the loop; unfinished pushes are retried before the next batch, at the end of the run, and by `--resume` (state in `OUT/hf_state.json`). To push an existing run by hand: `python3 scripts/hf_push.py --repo <id> --run-dir out/rule_gen_v434 [--dry-run]`.
 
 Key flags for `rule_gen_loop.py`:
 - `--init-rules {empty,auto,full}`: start $r_0$ empty (default), from Mathlib auto-mined rules, or from `rules/<from>-<to>/`.
@@ -108,6 +108,7 @@ Key flags for `rule_gen_loop.py`:
 
 Outputs under `out/rule_gen_v434/`:
 - `batches/b_<i>/step2_logs.jsonl`, `llm_logs.jsonl.gz`, `promotion_report.json` (one entry per rule-gen attempt), `batch_summary.json` (incl. `level`, `level_retry`, `hit_rate`)
+- `graph_status.jsonl.gz`: the Step 0 graph row (`module`, `path`, `depth`, `topo_rank`, `deps`, `mathlib_imports`) of every file processed so far, plus what the upgrade did to it: `status` (last detailed outcome), `new_status` (`ok`/`error`/`blocked`/`olean_emit_failed`; `null` while deferred), `old_status` (`null` = not checked), `changed`, `fixed_by` (`rules`/`llm`), `batch`, `ruleset`, `llm_calls`, `rule_edits`. Rewritten after every batch (a file seen again replaces its line); `graph.jsonl` itself is never modified.
 - `rulesets/r_<i>/` (`renames.jsonl`, `modules.jsonl`, `binder_changes.jsonl`, `arg_rules.jsonl`, `custom_rules.jsonl`, optional `custom_fixers.py`)
 - `releases/b_<i>_r_<j>/` (level-organized `<50MB` source tarballs, separate `<50MB` `.olean` tarballs, ruleset + logs tarball, and `manifest.json`)
 - `run_summary.json`

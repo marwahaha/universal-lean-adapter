@@ -6,6 +6,7 @@ Each batch commit contains
   releases/<b_tag>_r_<j>/manifest.json
   rulesets/r_<j>/...                                   the ruleset applied in the batch (first time it is used)
   batches/<b_tag>/batch_summary.json, step2_logs.jsonl, llm_logs.jsonl.gz, promotion_report.json
+  graph_status.jsonl.gz                                every file processed so far: graph row + what the upgrade did
   README.md                                            regenerated: last applied ruleset, its hit rate, per-batch table
 
 Used automatically by rule_gen_loop.py --hf-repo (in a background thread, so uploads never block or
@@ -164,6 +165,8 @@ def batch_files(run_dir: Path, b_tag: str, *, include_ruleset: bool = True) -> l
             if tb.name.startswith("ruleset_and_logs"):   # ruleset + logs are uploaded as plain files instead
                 continue
             files.append((f"releases/{rel_dir.name}/tarballs/{tb.name}", tb))
+    if (run_dir / "graph_status.jsonl.gz").is_file():     # cumulative: the latest copy is always the right one
+        files.append(("graph_status.jsonl.gz", run_dir / "graph_status.jsonl.gz"))
     rs = summary.get("ruleset_used")
     rs_dir = run_dir / "rulesets" / rs if rs else None
     if include_ruleset and rs_dir is not None and rs_dir.is_dir():
