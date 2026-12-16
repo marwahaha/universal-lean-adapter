@@ -19,7 +19,7 @@ def insertCache (cache : ImportCache) (key : ImportKey) (env : Environment) : Im
   let next := #[(key, env)] ++ cache.filter (fun entry => entry.1 != key)
   if next.size > maxCacheEntries then next.extract 0 maxCacheEntries else next
 
-def checkSource (modName text : String) (cache : ImportCache) :
+unsafe def checkSource (modName text : String) (cache : ImportCache) :
     IO (Json × ImportCache) := do
   let name := modName.toName
   let ctx := Parser.mkInputContext text (modName ++ ".lean")
@@ -34,13 +34,18 @@ def checkSource (modName text : String) (cache : ImportCache) :
         let messages := checkModuleNamePortability name ctx (HeaderSyntax.startPos header) messages
         pure (env.setMainModule name, messages, nextCache)
       | none =>
+        -- Lean clears this flag once an import has run, so a second, different header would fail with
+        -- "`enableInitializersExecution` must be run before calling `importModules`": set it every time.
+        enableInitializersExecution
         let (env, messages) ← processHeader header {} messages ctx (mainModule := name)
         let nextCache := if messages.hasErrors then cache else insertCache cache key env
         pure (env, messages, nextCache)
     if messages.hasErrors then pure (messages, cache) else do
-      let (_, st) ← (Frontend.processCommands.run ⟨ctx⟩).run
-        { commandState := Command.mkState env messages {}, parserState, cmdPos := parserState.pos }
-      pure (st.commandState.messages, cache)
+      -- `IO.processCommands` (what `lean` itself uses) collects the messages of every command
+      -- snapshot, including errors from declarations elaborated in background tasks. The bare
+      -- `Frontend.processCommands` loop does not, and reported every file as error-free.
+      let st ← IO.processCommands ctx parserState (Command.mkState env messages {})
+      pure (messages ++ st.commandState.messages, cache)
   let hbEnd ← IO.getNumHeartbeats
   let heartbeats := hbEnd - hbStart
   let mut errors : Array String := #[]

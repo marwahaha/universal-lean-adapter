@@ -20,6 +20,7 @@ DEFAULT_SECRETS = REPO / "secrets.json"
 RETRYABLE_HTTP = {408, 409, 425, 429}
 RATE_LIMIT_BACKOFF_CAP_S = 300.0
 NETWORK_BACKOFF_CAP_S = 60.0
+MAX_READ_TIMEOUTS = 2   # a reply slower than timeout_s twice will not be faster a third time
 
 
 class LLMError(RuntimeError):
@@ -59,6 +60,11 @@ class EndpointConfig:
     timeout_s: float = 180.0
     price_per_1m_prompt: float = 0.0
     price_per_1m_completion: float = 0.0
+
+
+def _is_timeout(exc: BaseException) -> bool:
+    """A read/connect timeout (socket.timeout is TimeoutError; urllib may wrap it in URLError)."""
+    return isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
 
 
 def _normalize_url(base_url: str) -> str:
@@ -130,8 +136,10 @@ class LLMClient:
         headers = {
             "Content-Type": "application/json",
             "Authorization": f"Bearer {self.config.api_key}",
+            "User-Agent": "universal-lean-adapter/1.0",   # bare Python-urllib is blocked by some firewalls
         }
         last_err: Exception | None = None
+        timeouts = 0
         t0 = time.monotonic()
         for attempt in range(self.max_retries):
             req = urllib.request.Request(self.url, data=payload, headers=headers, method="POST")
@@ -162,6 +170,12 @@ class LLMClient:
                 # URLError, RemoteDisconnected, IncompleteRead, ConnectionResetError, socket timeouts,
                 # truncated/invalid JSON bodies (json.JSONDecodeError / UnicodeDecodeError are ValueErrors).
                 last_err = exc
+                if _is_timeout(exc):
+                    timeouts += 1
+                    if timeouts >= MAX_READ_TIMEOUTS:
+                        raise LLMError(f"LLM API timed out {timeouts} times (timeout_s={self.config.timeout_s:g}); "
+                                       f"the reply takes longer than that: raise timeout_s, lower max_tokens or use "
+                                       f"a faster model", retryable=False) from exc
                 delay = min(NETWORK_BACKOFF_CAP_S, 2.0 * (2 ** attempt))
             if attempt < self.max_retries - 1:
                 self._sleep(delay + random.uniform(0, 0.25 * delay))
@@ -195,8 +209,18 @@ class LLMClient:
         }
 
 
+_THINK_RE = re.compile(r"<think>.*?(?:</think>|\Z)", re.S)
+
+
+def strip_thinking(text: str) -> str:
+    """Drop <think>...</think> reasoning that some models put inline in the reply (an unclosed one
+    runs to the end: the reply was cut off while thinking)."""
+    return _THINK_RE.sub("", text or "")
+
+
 def extract_lean_code(text: str) -> str:
     """Extract Lean source from fenced code blocks, or return stripped text."""
+    text = strip_thinking(text)
     blocks = re.findall(r"```(?:lean4?|lean)?\s*\n(.*?)```", text, re.S)
     if blocks:
         return max(blocks, key=len).rstrip() + "\n"
@@ -205,6 +229,7 @@ def extract_lean_code(text: str) -> str:
 
 def extract_json_payload(text: str) -> dict:
     """Extract a JSON object from raw or markdown-fenced LLM output."""
+    text = strip_thinking(text)
     fenced = re.findall(r"```(?:json)?\s*\n(.*?)```", text, re.S)
     for cand in [*fenced, text]:
         cand = cand.strip()

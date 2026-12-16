@@ -374,6 +374,26 @@ def _statuses(out_dir: Path) -> dict:
 
 
 class RobustnessTests(unittest.TestCase):
+    def test_llm_extractors_ignore_inline_thinking(self):
+        reply = ("<think>maybe ```lean\nwrong\n``` or {\"x\": 1}</think>\n"
+                 "```lean\ntheorem a : True := trivial\n```")
+        self.assertEqual(llm_api.extract_lean_code(reply), "theorem a : True := trivial\n")
+        self.assertEqual(llm_api.extract_json_payload('<think>{bad</think>{"renames": []}'), {"renames": []})
+        with self.assertRaises(ValueError):          # cut off while still thinking: nothing usable
+            llm_api.extract_json_payload('<think>{"renames": [] ... ')
+
+    def test_llm_api_gives_up_after_two_read_timeouts(self):
+        from unittest.mock import patch
+        cfg = llm_api.EndpointConfig(profile="fixer", base_url="https://x.example/v1", api_key="k", model="m",
+                                     timeout_s=600)
+        client = llm_api.LLMClient(cfg, max_retries=6, sleep_fn=lambda s: None)
+        with patch("urllib.request.urlopen", side_effect=TimeoutError("The read operation timed out")) as m:
+            with self.assertRaises(llm_api.LLMError) as cm:
+                client.chat([{"role": "user", "content": "x"}])
+        self.assertEqual(m.call_count, 2)                     # not 6 x 600 s
+        self.assertIn("timed out 2 times", str(cm.exception))
+        self.assertFalse(cm.exception.retryable)
+
     def test_llm_api_redirected_base_url_fails_clearly(self):
         import io
         import urllib.error
