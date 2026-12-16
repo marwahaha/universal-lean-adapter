@@ -917,6 +917,8 @@ _OUTCOME_LABELS = {
     "unchanged_ok": "no change",
     "fixed_by_rules": "fixed by rules",
     "fixed_by_llm": "fixed by LLM",
+    "source_error": "original fails to compile",
+    "source_blocked": "blocked by a dependency",
 }
 
 
