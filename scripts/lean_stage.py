@@ -6,10 +6,15 @@ a check. stage_env() copies, once per node, the toolchain (minus sources and sta
 every read-only LEAN_PATH directory to a local directory, and returns a lean binary and LEAN_PATH
 pointing at the copies. Output directories (the run's own build dirs, still being written) stay
 where they are. Concurrent jobs on one node share a copy: a lock file serializes the copy, a
-`.ready` marker makes later jobs reuse it. Without enough free space nothing is staged.
+`.ready` marker makes later jobs reuse it. A copy's name includes a fingerprint of its source (the
+mtimes and sizes of the source directory's top-level entries), so after e.g. a new Mathlib cache
+download the next job makes a fresh copy (and removes the stale one). Files are copied by
+COPY_THREADS threads (a network filesystem serves parallel reads much faster than one stream).
+Without enough free space nothing is staged.
 
     python3 scripts/lean_stage.py STAGE_DIR WORKSPACE      # stage one workspace by hand (prints paths)
 """
+import concurrent.futures as cf
 import fcntl
 import hashlib
 import os
@@ -24,6 +29,7 @@ from progress import log_line
 SKIP_SUFFIXES = (".a", ".lib", ".ilean", ".hash", ".trace", ".c", ".log", ".lean", ".json")
 SKIP_DIRS = {"src", ".git"}
 SPACE_MARGIN = 1.15   # require this much more free space than the copy needs
+COPY_THREADS = 32
 
 
 def _wanted(name: str) -> bool:
@@ -42,7 +48,8 @@ def _tree_size(src: Path) -> int:
     return total
 
 
-def _copy_tree(src: Path, dst: Path) -> None:
+def _copy_tree(src: Path, dst: Path, threads: int = COPY_THREADS) -> None:
+    jobs = []
     for root, dirs, files in os.walk(src):
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
         rel = os.path.relpath(root, src)
@@ -55,7 +62,31 @@ def _copy_tree(src: Path, dst: Path) -> None:
             if os.path.islink(s):
                 os.symlink(os.readlink(s), d)
             else:
-                shutil.copy2(s, d)
+                jobs.append((s, d))
+    with cf.ThreadPoolExecutor(max_workers=max(1, threads)) as ex:
+        for fut in [ex.submit(shutil.copy2, s, d) for s, d in jobs]:
+            fut.result()      # re-raise the first copy error
+
+
+def _fingerprint(src: Path) -> str:
+    """Cheap change marker of a source tree: mtime (and size) of the directory and its top-level entries."""
+    h = hashlib.sha1()
+    st = src.stat()
+    h.update(f"{st.st_mtime_ns}".encode())
+    with os.scandir(src) as it:
+        for e in sorted(it, key=lambda e: e.name):
+            try:
+                es = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            h.update(f"|{e.name}:{es.st_mtime_ns}:{es.st_size if e.is_file(follow_symlinks=False) else 0}".encode())
+    return h.hexdigest()[:10]
+
+
+def _dst_for(src: Path, stage_root: Path) -> tuple[str, Path]:
+    """(lock key, copy dir) of a resolved source dir."""
+    key = hashlib.sha1(str(src).encode()).hexdigest()[:12]
+    return key, stage_root / f"{key}-{_fingerprint(src)}-{src.name}"
 
 
 def _fs_type(path: Path) -> str:
@@ -75,8 +106,7 @@ def _fs_type(path: Path) -> str:
 def stage_dir(src: Path, stage_root: Path) -> Path:
     """Local copy of `src` under stage_root (created once per node; reused after that)."""
     src = src.resolve()
-    key = hashlib.sha1(str(src).encode()).hexdigest()[:12]
-    dst = stage_root / f"{key}-{src.name}"
+    key, dst = _dst_for(src, stage_root)
     if (dst / ".ready").is_file():
         return dst
     stage_root.mkdir(parents=True, exist_ok=True)
@@ -89,7 +119,11 @@ def stage_dir(src: Path, stage_root: Path) -> Path:
         _copy_tree(src, tmp)
         shutil.rmtree(dst, ignore_errors=True)
         tmp.rename(dst)
-        (dst / ".ready").touch()
+        (dst / ".ready").write_text(str(src) + "\n")
+        for old in stage_root.glob(f"{key}-*"):      # copies of an older state of the same source
+            if old.is_dir() and old != dst:
+                log_line("lean_stage", f"removing stale copy {old.name}")
+                shutil.rmtree(old, ignore_errors=True)
     return dst
 
 
@@ -122,8 +156,7 @@ def stage_env(lean_bin: str, env: dict, stage_root: Path, *, keep: list[str] = (
 
     need = 0
     for d in [toolchain, *to_stage]:
-        key = hashlib.sha1(str(d.resolve()).encode()).hexdigest()[:12]
-        if not (stage_root / f"{key}-{d.resolve().name}" / ".ready").is_file():
+        if not (_dst_for(d.resolve(), stage_root)[1] / ".ready").is_file():
             need += _tree_size(d)
     probe = stage_root if stage_root.exists() else stage_root.parent
     while not probe.exists():

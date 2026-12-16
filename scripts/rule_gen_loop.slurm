@@ -50,7 +50,28 @@ OVERLAY="${OVERLAY:-$SCRATCH/envs/overlay-15GB-500K.ext3}"
 SIF="${SIF:-/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif}"
 HF_REPO="${HF_REPO:-}"                                            # optional: Hugging Face dataset repo id (public)
 # Node-local copy of the toolchains + Mathlib .oleans (lean_stage.py); set STAGE_DIR= (empty) to read them from $SCRATCH.
-STAGE_DIR="${STAGE_DIR-${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/lean-stage-$USER}"
+# Default: a node-wide folder that outlives the job (/state/partition1, the node's local disk), so a later
+# job on the same node reuses the copy (~22 GB). $SLURM_TMPDIR is deleted after every job: only a fallback.
+if [ -z "${STAGE_DIR+x}" ]; then
+    if [ -d /state/partition1 ] && [ -w /state/partition1 ]; then
+        STAGE_DIR="/state/partition1/lean-stage-$USER"
+    else
+        STAGE_DIR="${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/lean-stage-$USER"
+    fi
+fi
+PERSISTENT_WORKERS="${PERSISTENT_WORKERS:-8}"
+CPUS="${SLURM_CPUS_PER_TASK:-16}"
+# Per-worker memory cap (MB, `lean -M`): 3/4 of the job's memory shared by both pools' workers, so one huge
+# file is recorded as "memory_limit" instead of the job being OOM-killed. WORKER_MEMORY_MB=0 turns it off.
+if [ -z "${WORKER_MEMORY_MB:-}" ]; then
+    if [ -n "${SLURM_MEM_PER_NODE:-}" ]; then
+        WORKER_MEMORY_MB=$(( SLURM_MEM_PER_NODE * 3 / 4 / (2 * PERSISTENT_WORKERS) ))
+    else
+        WORKER_MEMORY_MB=0
+    fi
+fi
+# Threads per worker (`lean -j`): a fair share of the job's CPUs instead of every worker using all of them.
+WORKER_THREADS="${WORKER_THREADS:-$(( CPUS / PERSISTENT_WORKERS > 0 ? CPUS / PERSISTENT_WORKERS : 1 ))}"
 
 [ "${1:-}" = "--" ] && shift
 EXTRA_ARGS=("$@")
@@ -85,8 +106,10 @@ CMD=(
     --secrets "$SECRETS"
     --init-rules empty
     --batch-base-size 100
-    -j "${JOBS:-${SLURM_CPUS_PER_TASK:-16}}"
-    --persistent-workers "${PERSISTENT_WORKERS:-8}"
+    -j "${JOBS:-$CPUS}"
+    --persistent-workers "$PERSISTENT_WORKERS"
+    --worker-memory-mb "$WORKER_MEMORY_MB"
+    --worker-threads "$WORKER_THREADS"
 )
 # Formalpedia commit of the image (written by fetch_formalpedia.slurm / scripts/corpus_source.py record).
 if [ -n "$DATASET_SQSH" ] && [ -f "$DATASET_SQSH.source.json" ]; then
@@ -106,6 +129,7 @@ if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
     CMD+=("${EXTRA_ARGS[@]}")
 fi
 echo "Starting rule-gen-update job: step0=$STEP0_DIR sqsh=${DATASET_SQSH:-none} out=$OUT_DIR hf=${HF_REPO:-off}"
+echo "Lean workers: $PERSISTENT_WORKERS per version, memory cap ${WORKER_MEMORY_MB} MB, $WORKER_THREADS thread(s) each; stage dir ${STAGE_DIR:-off}"
 
 # The inner script is single-quoted (nothing is expanded by this shell); ELAN_DIR, REPO and the
 # command are passed as positional args so `$` or quotes inside any argument are never re-interpreted.

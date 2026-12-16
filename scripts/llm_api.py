@@ -186,9 +186,12 @@ class LLMClient:
         latency_s = round(time.monotonic() - t0, 3)
         choices = body.get("choices") or []
         content = ""
+        finish_reason = None
         if choices:
             msg = choices[0].get("message") or {}
             content = msg.get("content") or ""
+            # "length" = cut off at max_tokens (a reasoning model may spend them all thinking)
+            finish_reason = choices[0].get("finish_reason")
         usage = body.get("usage") or {}
         pt = int(usage.get("prompt_tokens", 0))
         ct = int(usage.get("completion_tokens", 0))
@@ -204,6 +207,7 @@ class LLMClient:
             "total_tokens": tt,
             "cost_usd": cost,
             "latency_s": latency_s,
+            "finish_reason": finish_reason,
             "model": self.config.model,
             "profile": self.config.profile,
         }

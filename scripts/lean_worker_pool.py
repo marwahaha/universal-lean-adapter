@@ -66,11 +66,16 @@ def resolve_lean_env(ws: Path, extra_lean_path: str = "", *, read_only_workspace
     return lean, env
 
 
+# Lean's error when a process goes over its `-M` memory cap.
+MEMORY_LIMIT_MSG = "excessive memory consumption"
+
+
 class _WorkerSlot:
     """Single persistent Lean subprocess with synchronized request/response and timeout respawn."""
 
-    def __init__(self, lean_bin: str, ws: Path, env: dict):
+    def __init__(self, lean_bin: str, ws: Path, env: dict, lean_args: tuple[str, ...] = ()):
         self.lean_bin = lean_bin
+        self.lean_args = tuple(lean_args)
         self.ws = ws
         self.env = env
         self.lock = threading.Lock()
@@ -85,7 +90,7 @@ class _WorkerSlot:
         self._lines = queue.Queue()
         self._stderr_tail = []
         self._proc = subprocess.Popen(
-            [self.lean_bin, "--run", str(WORKER_LEAN)],
+            [self.lean_bin, *self.lean_args, "--run", str(WORKER_LEAN)],
             cwd=str(self.ws),
             env=self.env,
             stdin=subprocess.PIPE,
@@ -150,6 +155,7 @@ class _WorkerSlot:
                 self._proc.stdin.write(payload + "\n")
                 self._proc.stdin.flush()
                 resp, strays = None, 0
+                stray_tail: list[str] = []      # e.g. `lean --run` printing why the worker failed to start
                 while True:
                     raw = self._lines.get(timeout=max(0.0, t0 + timeout - time.monotonic()))
                     if raw is None:
@@ -160,6 +166,7 @@ class _WorkerSlot:
                     # stray stdout (e.g. IO output of the checked file) or a stale response:
                     # skip it rather than shift every later response by one
                     strays += 1
+                    stray_tail = (stray_tail + [raw.strip()[:300]])[-3:]
                     if strays > MAX_STRAY_LINES:
                         self._kill()
                         return {"ok": False, "errors": [f"worker protocol desync: {raw[:200]}"],
@@ -180,7 +187,7 @@ class _WorkerSlot:
 
             elapsed = round(time.monotonic() - t0, 3)
             if raw is None:
-                tail = " | ".join(self._stderr_tail[-5:])
+                tail = " | ".join([*stray_tail, *self._stderr_tail[-5:]])
                 self._kill()
                 msg = f"worker exited unexpectedly: {tail}" if tail else "worker exited unexpectedly"
                 return {"ok": False, "errors": [msg[:500]], "kernel_wall_s": elapsed,
@@ -189,6 +196,10 @@ class _WorkerSlot:
             self.last_header = header_key
             ok = resp.get("status") == "ok" and not resp.get("errors")
             errs = [str(e)[:500] for e in resp.get("errors", [])]
+            if any(MEMORY_LIMIT_MSG in e for e in errs):
+                # Over the `-M` cap. The process keeps that memory, so every later file would fail the
+                # same way: restart the worker (the next request spawns a fresh one).
+                self._kill()
             return {
                 "ok": ok,
                 "errors": errs,
@@ -239,12 +250,21 @@ class LeanWorkerPool:
 
     def __init__(self, ws: Path, num_workers: int, extra_lean_path: str = "", *,
                  lean_bin: str | None = None, env: dict | None = None,
-                 read_only_workspace: bool = False):
+                 read_only_workspace: bool = False,
+                 memory_mb: int = 0, threads: int = 0):
+        """memory_mb > 0 caps each worker's heap (`lean -M`; going over is reported as the error
+        "(kernel) excessive memory consumption detected"); threads > 0 sets `lean -j`."""
         if num_workers < 1:
             raise ValueError("num_workers must be >= 1")
         if lean_bin is None or env is None:
             lean_bin, env = resolve_lean_env(ws, extra_lean_path, read_only_workspace=read_only_workspace)
-        self.slots = [_WorkerSlot(lean_bin, ws, env) for _ in range(num_workers)]
+        lean_args: list[str] = []
+        if memory_mb and memory_mb > 0:
+            lean_args += ["-M", str(int(memory_mb))]
+        if threads and threads > 0:
+            lean_args += ["-j", str(int(threads))]
+        self.lean_args = tuple(lean_args)
+        self.slots = [_WorkerSlot(lean_bin, ws, env, self.lean_args) for _ in range(num_workers)]
         self._rr = 0
         self._rr_lock = threading.Lock()
 

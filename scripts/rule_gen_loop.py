@@ -19,6 +19,7 @@ repo (scripts/hf_push.py).
 """
 import argparse
 import concurrent.futures as cf
+import difflib
 import gzip
 import json
 import os
@@ -37,6 +38,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
 import corpus_source
+import fixer_edits
 import fp_step0_graph
 import hf_push
 import lean_stage
@@ -75,27 +77,11 @@ def _emit_olean(lean_bin: str, env: dict, root: Path, rel_path: str, build_dir: 
         return False, round(time.monotonic() - t0, 3), 1
 
 
-def _build_fixer_messages(module: str, source: str, errors: list[str],
-                          from_v: str, to_v: str, attempt: int) -> list[dict]:
-    err_txt = "\n".join(str(e) for e in errors[:20])
-    return [
-        {
-            "role": "system",
-            "content": (
-                f"You are an expert Lean 4 / Mathlib migration engineer upgrading code from {from_v} to {to_v}. "
-                "Fix the compiler errors without changing any theorem/lemma statements or adding `sorry`, `admit`, "
-                "`axiom`, or `native_decide`. Return ONLY the complete updated Lean file inside a ```lean``` block."
-            ),
-        },
-        {
-            "role": "user",
-            "content": (
-                f"Module: `{module}` (attempt {attempt})\n\n"
-                f"Lean {to_v} compiler errors:\n```\n{err_txt}\n```\n\n"
-                f"Current Lean source:\n```lean\n{source}\n```"
-            ),
-        },
-    ]
+def _repair_diff(before: str, after: str, limit: int = 3000) -> str:
+    """Unified diff of a verified repair (what changed, with 2 lines of context), capped at `limit` chars."""
+    d = "".join(difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
+                                     "before.lean", "after.lean", n=2))
+    return d if len(d) <= limit else d[:limit] + "\n... (diff truncated)"
 
 
 def _build_rulegen_messages(from_v: str, to_v: str, batch_idx: int,
@@ -105,9 +91,8 @@ def _build_rulegen_messages(from_v: str, to_v: str, batch_idx: int,
     for r in repairs[:15]:
         repair_samples.append({
             "module": r["module"],
-            "errors_before": r["errors_before"][:6],
-            "before_excerpt": r["before"][:1800],
-            "after_excerpt": r["after"][:1800],
+            "errors_before": [str(e)[:400] for e in r["errors_before"][:6]],
+            "diff": r["diff"] if "diff" in r else _repair_diff(r["before"], r["after"]),
         })
     unresolved_samples = [
         {"module": u["module"], "errors": u["errors"][:6]}
@@ -138,7 +123,7 @@ def _build_rulegen_messages(from_v: str, to_v: str, batch_idx: int,
                 f"Batch {batch_idx} summary.\n"
                 f"Previous ruleset summary: {json.dumps(prev_summary)}\n\n"
                 f"{schema_doc}\n\n"
-                f"Verified LLM repair pairs ({len(repairs)} total, showing {len(repair_samples)}):\n"
+                f"Verified LLM repairs as unified diffs ({len(repairs)} total, showing {len(repair_samples)}):\n"
                 f"{json.dumps(repair_samples, ensure_ascii=False)}\n\n"
                 f"Remaining unresolved failures ({len(unresolved)} total, showing {len(unresolved_samples)}):\n"
                 f"{json.dumps(unresolved_samples, ensure_ascii=False)}"
@@ -255,18 +240,28 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         new_lean, new_env = lean_worker_pool.resolve_lean_env(args.new_ws, str(build_new))
         if getattr(args, "stage_dir", None):
             # Node-local copies of the toolchains and Mathlib (& co.): imports read local disk, not $SCRATCH.
-            old_lean, old_env = lean_stage.stage_env(old_lean, old_env, Path(args.stage_dir),
-                                                     keep=[str(build_old)], cwd=args.old_ws)
-            new_lean, new_env = lean_stage.stage_env(new_lean, new_env, Path(args.stage_dir),
-                                                     keep=[str(build_new)], cwd=args.new_ws)
+            # Both versions at once (copying is I/O-bound; the two trees are independent).
+            with cf.ThreadPoolExecutor(max_workers=2) as ex:
+                f_old = ex.submit(lean_stage.stage_env, old_lean, old_env, Path(args.stage_dir),
+                                  keep=[str(build_old)], cwd=args.old_ws)
+                f_new = ex.submit(lean_stage.stage_env, new_lean, new_env, Path(args.stage_dir),
+                                  keep=[str(build_new)], cwd=args.new_ws)
+                (old_lean, old_env), (new_lean, new_env) = f_old.result(), f_new.result()
+        pool_kw = {"memory_mb": getattr(args, "worker_memory_mb", 0) or 0,
+                   "threads": getattr(args, "worker_threads", 0) or 0}
+        if pool_kw["memory_mb"] or pool_kw["threads"]:
+            log_line("rule_gen_loop", f"Lean workers: memory cap {pool_kw['memory_mb'] or 'none'} MB, "
+                                      f"threads {pool_kw['threads'] or 'default'} (each)")
         if old_pool is None:
             old_pool = lean_worker_pool.LeanWorkerPool(
-                args.old_ws, args.persistent_workers, lean_bin=old_lean, env=old_env,
+                args.old_ws, args.persistent_workers, lean_bin=old_lean, env=old_env, **pool_kw,
             )
         if new_pool is None:
             new_pool = lean_worker_pool.LeanWorkerPool(
-                args.new_ws, args.persistent_workers, lean_bin=new_lean, env=new_env,
+                args.new_ws, args.persistent_workers, lean_bin=new_lean, env=new_env, **pool_kw,
             )
+        if pool_kw["memory_mb"]:
+            _check_memory_cap(old_pool, new_pool, rows, pool_kw["memory_mb"])
         if emit_fn is None:
             def _default_emit(ver, root, rel_path):
                 if ver == "old":
@@ -289,6 +284,9 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     # [{"module", "path", "kind": unchanged|rules|llm, "errors"}] from b_1..b_{i-1} for regression tests.
     # Sources are loaded lazily at sampling time (original text, or the verified LLM fix for kind=llm).
     passing_history: list[dict] = []
+    # Files the current ruleset failed on (repaired by the LLM, or still broken), carried across batches
+    # until there are --min-rulegen-unresolved of them; then Step 3 synthesizes a ruleset from all of them.
+    rulegen_pending: dict[str, list] = {"repairs": [], "unresolved": []}
     all_batch_summaries = []
     completed = 0          # batches executed (regular + level retries) -> b_<n> numbering
     plan_idx = 0           # next regular batch in `batches`
@@ -308,6 +306,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         old_status, new_status = st["old_status"], st["new_status"]
         defer_counts, deferred_queue = st["defer_counts"], st["deferred_queue"]
         passing_history = st["passing_history"]
+        rulegen_pending = st.get("rulegen_pending") or rulegen_pending
         for i in range(1, completed + 1):
             bs = batches_dir / f"b_{i:03d}" / "batch_summary.json"
             if bs.is_file():
@@ -405,6 +404,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             "defer_counts": defer_counts,
             "deferred_queue": deferred_queue,
             "passing_history": passing_history,
+            "rulegen_pending": rulegen_pending,
             "formalpedia_commit": (formalpedia or {}).get("commit"),
         }) + "\n", encoding="utf-8")
         tmp.replace(state_path)
@@ -484,6 +484,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 "olean_emit_failed": 0,
                 "timeouts": 0,          # checks killed after --timeout (either version)
                 "worker_failures": 0,   # Lean worker crashed / exited (e.g. out of memory)
+                "memory_limits": 0,     # hit the per-worker memory cap (--worker-memory-mb)
                 "level": b_level,
                 "level_retry": is_retry,
                 "broken_new": 0,
@@ -711,8 +712,10 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 attempt_text = cur_text
                 attempt_errs = cur_errs
                 llm_failed = False
+                note = ""      # why the previous reply could not be used (shown in the next prompt)
                 for attempt in range(1, args.max_llm_attempts + 1):
-                    msgs = _build_fixer_messages(mod, attempt_text, attempt_errs, args.from_v, args.to_v, attempt)
+                    msgs = fixer_edits.build_messages(mod, attempt_text, attempt_errs, args.from_v, args.to_v,
+                                                      attempt, note)
                     try:
                         resp = fixer_client.chat(msgs)
                         if not isinstance(resp, dict) or not isinstance(resp.get("content"), str):
@@ -736,23 +739,32 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     lrec = {"kind": "fixer", "module": mod, "attempt": attempt,
                             "ruleset": f"r_{current_ruleset_idx:03d}", "request": msgs, "response": resp["content"],
                             **{k: resp.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens",
-                                                        "cost_usd", "latency_s")}}
+                                                        "cost_usd", "latency_s", "finish_reason")}}
                     with state_lock:
                         llm_records.append(lrec)
 
-                    cand = llm_api.extract_lean_code(resp["content"])
+                    # A rejected reply leaves the file as it was; the next prompt says what was wrong.
+                    cand, reply_kind, note = fixer_edits.candidate_from_reply(
+                        attempt_text, resp["content"], resp.get("finish_reason"),
+                        strip_thinking=llm_api.strip_thinking)
+                    lrec["reply_kind"] = reply_kind
+                    if cand is None:
+                        lrec["outcome"] = reply_kind    # truncated / empty_reply / bad_edits / no_edits / unparseable
+                        lrec["problem"] = note[:1000]
+                        continue
                     fa = forbidden_counts(cand)
                     if any(fa[w] > fb[w] for w in fb):
-                        attempt_errs = ["rejected: candidate introduced forbidden construct (sorry/admit/axiom/native_decide)"]
+                        note = "the edits introduced a forbidden construct (sorry/admit/axiom/native_decide)"
                         lrec["outcome"] = "rejected_forbidden"
                         continue
                     ha = headers(cand)
                     altered = [n for n in hb_orig if ha.get(n) not in (hb_orig[n], hb_ruled.get(n))]
                     if altered:
-                        attempt_errs = ["rejected: declaration header altered (statements must be preserved): "
-                                        + ", ".join(altered[:5])]
+                        note = ("the edits changed declaration statements, which must be preserved: "
+                                + ", ".join(altered[:5]))
                         lrec["outcome"] = "rejected_header"
                         continue
+                    note = ""
                     d_cand = _check(new_pool, mod, cand, new_olean)
                     rec["lean_calls"] += d_cand["lean_calls"]
                     rec["kernel_wall_s"] += d_cand["kernel_wall_s"]
@@ -765,11 +777,11 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         fixed_by_llm = True
                         _succeed(cand, "fixed_by_llm", "llm", d_cand, extra=lambda: repairs_for_rulegen.append({
                             "module": mod,
-                            "before": cur_text,           # text after r_{i-1} (what the LLM saw)
-                            "after": cand,
-                            "errors_before": cur_errs,
+                            # text after r_{i-1} (what the LLM saw) -> verified fix
+                            "diff": _repair_diff(cur_text, cand),
+                            "errors_before": [str(e) for e in cur_errs[:20]],
                             "original": orig_text,        # pre-r_{i-1} text: A/B samples re-apply rulesets to this
-                            "errors_original": d_unch["errors"],
+                            "errors_original": [str(e) for e in d_unch["errors"][:20]],
                         }))
                         return
                     attempt_text = cand
@@ -778,8 +790,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 rec["final_errors"] = attempt_errs[:5]
                 with state_lock:
                     unresolved_for_rulegen.append({
-                        "module": mod, "errors": attempt_errs,
-                        "original": orig_text, "errors_original": d_unch["errors"],
+                        "module": mod, "errors": [str(e) for e in attempt_errs[:20]],
+                        "original": orig_text, "errors_original": [str(e) for e in d_unch["errors"][:20]],
                     })
                     final_fail = "llm_error" if llm_failed else "failed"
                     if args.defer_failed and defer_counts.get(mod, 0) < args.max_deferrals:
@@ -824,7 +836,25 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             # break some previously passing files); otherwise the LLM is asked again with feedback, up to
             # --max-rulegen-attempts times.
             step3_info = {"ruleset_updated": False, "ruleset_id": f"r_{current_ruleset_idx:03d}", "attempts": 0}
-            if needed_llm and (repairs_for_rulegen or unresolved_for_rulegen):
+            # Pool this batch's failures of the ruleset with those carried over from earlier batches
+            # (one entry per module, newest wins; capped so loop_state.json stays small).
+            for key, new_items in (("repairs", repairs_for_rulegen), ("unresolved", unresolved_for_rulegen)):
+                fresh = {x["module"] for x in new_items}
+                rulegen_pending[key] = ([x for x in rulegen_pending[key] if x["module"] not in fresh]
+                                        + new_items)[-RULEGEN_POOL_CAP:]
+            repairs_for_rulegen = list(rulegen_pending["repairs"])
+            unresolved_for_rulegen = list(rulegen_pending["unresolved"])
+            n_pending = len({x["module"] for x in repairs_for_rulegen + unresolved_for_rulegen})
+            min_pending = max(1, getattr(args, "min_rulegen_unresolved", 1) or 1)
+            level_closing = not (plan_idx < len(batches) and _level(batches[plan_idx]) == b_level)
+            # Deferred files only get a level retry under a newer ruleset: don't make them wait for the threshold.
+            run_step3 = n_pending >= min_pending or (n_pending > 0 and level_closing and bool(next_deferred))
+            step3_info["pending_files"] = n_pending
+            if n_pending and not run_step3:
+                log_line("rule_gen_loop", f"[{b_tag}] Step 3 waits: {n_pending} file(s) the rules did not fix so far, "
+                         f"rule synthesis starts at {min_pending} (--min-rulegen-unresolved)")
+            if run_step3:
+                rulegen_pending = {"repairs": [], "unresolved": []}   # used now, whatever the gate decides
                 log_line("rule_gen_loop", f"[{b_tag}] Step 3: synthesizing r_{current_ruleset_idx + 1:03d} "
                          f"(repairs={len(repairs_for_rulegen)}, unresolved={len(unresolved_for_rulegen)})")
                 prev_sum = rule_engine.ruleset_summary(current_ruleset)
@@ -869,7 +899,12 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                             raise ValueError(f"malformed LLM response: {type(rg_resp).__name__}")
                         rg_rec["response"] = rg_resp["content"]
                         rg_rec.update({k: rg_resp.get(k) for k in ("prompt_tokens", "completion_tokens",
-                                                                    "total_tokens", "cost_usd", "latency_s")})
+                                                                    "total_tokens", "cost_usd", "latency_s",
+                                                                    "finish_reason")})
+                        if rg_resp.get("finish_reason") == "length":
+                            log_line("rule_gen_loop", f"[{b_tag}] rule-gen attempt {rg_attempt}: reply cut off at "
+                                     f"max_tokens ({rg_resp['completion_tokens']} tokens); raise max_tokens "
+                                     "of the rule_gen profile if this repeats")
                         b_stats["llm_calls"] += 1
                         b_stats["prompt_tokens"] += rg_resp["prompt_tokens"]
                         b_stats["completion_tokens"] += rg_resp["completion_tokens"]
@@ -937,7 +972,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 if not step3_info["ruleset_updated"]:
                     log_line("rule_gen_loop", f"[{b_tag}] no ruleset raised resolution after "
                              f"{step3_info['attempts']} attempt(s); keeping r_{current_ruleset_idx:03d}")
-            else:
+            elif not n_pending:
                 log_line("rule_gen_loop", f"[{b_tag}] r_{current_ruleset_idx:03d} handled all eligible files; skipping rule synthesis")
 
             # Deferred files: keep them for the next batch of this level, or for a level retry batch if a
@@ -977,7 +1012,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                      f"failed {s['old_failed']}, not needed {s['old_skipped']} | no change needed {s['unchanged_ok']} | broke under {args.to_v} "
                      f"{s['broken_new']}: fixed by rules {s['fixed_by_rules']}, by LLM {s['fixed_by_llm']}, "
                      f"deferred {s['deferred']}, blocked {s['blocked']}, failed {s['failed']} | timeouts {s['timeouts']}, "
-                     f"worker crashes {s['worker_failures']} | hit rate "
+                     f"memory cap {s['memory_limits']}, worker crashes {s['worker_failures']} | hit rate "
                      + (f"{s['hit_rate']:.1%}" if s["hit_rate"] is not None else "n/a"))
 
             # Package <50MB topo-level release tarballs (ruleset + logs + migrated sources + .oleans).
@@ -1040,6 +1075,9 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     return run_summary
 
 
+RULEGEN_POOL_CAP = 100      # max carried-over repairs (and unresolved files) waiting for Step 3
+
+
 # Short labels for the progress bar's outcome tally (other statuses are shown with spaces for "_").
 _OUTCOME_LABELS = {
     "unchanged_ok": "no change",
@@ -1050,6 +1088,8 @@ _OUTCOME_LABELS = {
     "source_worker_failure": "Lean worker crashed (original)",
     "source_blocked": "blocked by a dependency",
     "timeout": "timed out",
+    "memory_limit": "hit the memory cap",
+    "source_memory_limit": "original hit the memory cap",
     "worker_failure": "Lean worker crashed",
 }
 
@@ -1060,14 +1100,31 @@ def _import_key(row: dict) -> tuple:
 
 
 def _infra_failure(d: dict) -> str | None:
-    """'timeout' / 'worker_failure' when a check failed for reasons that say nothing about the file's
+    """'timeout' / 'memory_limit' / 'worker_failure' when a check failed for reasons that say nothing about the file's
     Lean (see lean_worker_pool: the worker was killed after --timeout, crashed, or desynced)."""
     errs = d.get("errors") or []
     if errs == ["timeout"]:
         return "timeout"
+    # Hit the per-worker memory cap (--worker-memory-mb, `lean -M`): a resource limit, not a Lean error.
+    if any(lean_worker_pool.MEMORY_LIMIT_MSG in str(e) for e in errs):
+        return "memory_limit"
     if errs and str(errs[0]).startswith(("worker crashed", "worker exited unexpectedly", "worker protocol desync")):
         return "worker_failure"
     return None
+
+
+def _check_memory_cap(old_pool, new_pool, rows: list[dict], memory_mb: int) -> None:
+    """Fail fast if --worker-memory-mb is too low for a worker to start and import what the corpus
+    imports (otherwise every file would be recorded as 'memory_limit'). Also warms both pools."""
+    header = "import Mathlib\n" if any(r.get("mathlib_imports") for r in rows[:1000]) else ""
+    for name, pool in (("old", old_pool), ("new", new_pool)):
+        d = pool.check_detailed("UlaMemoryCapCheck", header + "theorem ula_ok : True := trivial\n", timeout=1800)
+        if not d["ok"] and _infra_failure(d) == "memory_limit":
+            raise SystemExit(f"--worker-memory-mb {memory_mb} is too low: the {name} Lean worker cannot even "
+                             f"{'import Mathlib' if header else 'start'} under it. Raise it (WORKER_MEMORY_MB, or "
+                             "more --mem / fewer PERSISTENT_WORKERS) or pass 0 for no cap.")
+        if not d["ok"]:
+            log_line("rule_gen_loop", f"WARNING: {name} startup check failed: {'; '.join(map(str, d['errors'][:2]))[:300]}")
 
 
 def _check_formalpedia_commit(args) -> dict | None:
@@ -1122,6 +1179,15 @@ def main():
                     help="Ask the rule-gen LLM again (with feedback) when its ruleset does not raise the resolution rate")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="Parallel workers per topological depth level")
     ap.add_argument("--persistent-workers", type=int, default=8)
+    ap.add_argument("--worker-memory-mb", type=int, default=0,
+                    help="Memory cap per Lean worker in MB (`lean -M`; 0 = none). A file that needs more is "
+                         "recorded as 'memory_limit' (never sent to the LLM) instead of the job running out of memory")
+    ap.add_argument("--worker-threads", type=int, default=0,
+                    help="Threads per Lean worker (`lean -j`; 0 = Lean's default, all cores)")
+    ap.add_argument("--min-rulegen-unresolved", type=int, default=5,
+                    help="Run Step 3 (rule synthesis) once at least this many files were not fixed by the current "
+                         "ruleset; until then they carry over to later batches (a level that closes with deferred "
+                         "files runs Step 3 anyway)")
     ap.add_argument("--stage-dir", type=Path, default=None,
                     help="node-local directory to copy the Lean toolchains and library .oleans to before "
                          "starting workers (skipped if there is not enough space)")

@@ -479,6 +479,66 @@ class RobustnessTests(unittest.TestCase):
             self.assertIn("fixer", kinds)
             self.assertIn("rule_gen", kinds)
 
+    def test_memory_cap_is_its_own_outcome_and_pool_passes_lean_flags(self):
+        self.assertEqual(rule_gen_loop._infra_failure(
+            {"errors": ["12:0: (kernel) excessive memory consumption detected"]}), "memory_limit")
+        self.assertIsNone(rule_gen_loop._infra_failure({"errors": ["1:0: unknown identifier `x`"]}))
+        import lean_worker_pool
+        pool = lean_worker_pool.LeanWorkerPool(Path("."), 2, lean_bin="lean", env={}, memory_mb=8000, threads=3)
+        self.assertEqual(pool.slots[1].lean_args, ("-M", "8000", "-j", "3"))
+        self.assertEqual(lean_worker_pool.LeanWorkerPool(Path("."), 1, lean_bin="lean", env={}).slots[0].lean_args, ())
+
+    def test_fixer_search_replace_edits_and_truncated_replies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+            replies = [_llm_resp(""), _llm_resp(json.dumps({"edits": [{"search": "OldApi", "replace": "NewApi"}]}))]
+            replies[0]["finish_reason"] = "length"
+            prompts = []
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root, max_llm_attempts=2),
+                fixer_client=SimpleNamespace(chat=lambda m: prompts.append(m) or replies.pop(0)),
+                rulegen_client=_NO_LLM, old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            self.assertEqual(_statuses(out_dir)["Definitions.D1"], ["fixed_by_llm"])
+            self.assertIn("cut off at the token limit", prompts[1][1]["content"])   # told why attempt 1 failed
+            with gzip.open(out_dir / "batches" / "b_001" / "llm_logs.jsonl.gz", "rt") as f:
+                fx = [json.loads(l) for l in f if json.loads(l)["kind"] == "fixer"]
+            self.assertEqual([(r["outcome"], r["finish_reason"]) for r in fx],
+                             [("truncated", "length"), ("accepted", None)])
+            self.assertEqual(summary["batches"][0]["fixed_by_llm"], 1)
+
+    def test_rule_synthesis_waits_for_enough_unfixed_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            for i in (1, 2, 3):                                   # one level, three batches of one file
+                (src / "Definitions" / f"D{i}.lean").write_text(f"def d{i} := OldApi\n")
+            step0_out = root / "step0"
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+            fix = SimpleNamespace(chat=lambda m: _llm_resp(json.dumps(
+                {"edits": [{"search": "OldApi", "replace": "NewApi"}]})))
+            rg_prompts = []
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root, min_rulegen_unresolved=2, max_rulegen_attempts=1),
+                fixer_client=fix,
+                rulegen_client=SimpleNamespace(chat=lambda m: rg_prompts.append(m) or _llm_resp("{}")),
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            s3 = [b["step3"] for b in summary["batches"]]
+            self.assertEqual([(x["pending_files"], x["attempts"]) for x in s3], [(1, 0), (2, 1), (1, 0)])
+            self.assertEqual(len(rg_prompts), 1)
+            self.assertIn("(2 total", rg_prompts[0][1]["content"])     # b_001's repair was carried over
+            self.assertIn("+def d", rg_prompts[0][1]["content"])       # repairs are sent as diffs
+            st = json.loads((out_dir / "loop_state.json").read_text())
+            self.assertEqual([r["module"] for r in st["rulegen_pending"]["repairs"]], ["Definitions.D3"])
+
     def test_timeouts_and_worker_crashes_are_not_compile_errors_and_skip_the_llm(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -65,6 +65,26 @@ class PersistentWorkerTest(unittest.TestCase):
             self.assertTrue(b["ok"], b)                       # imports the worker-written .olean
             self.assertNotIn("olean_written", b)              # not asked for one
 
+    def test_memory_cap_is_reported_and_the_worker_recovers(self):
+        import sys
+        sys.path.insert(0, str(REPO / "scripts"))
+        import lean_worker_pool
+        import rule_gen_loop
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "lean-toolchain").write_text(TOOLCHAIN + "\n")
+            with lean_worker_pool.LeanWorkerPool(ws, 1, lean_bin="lean", env=dict(os.environ), memory_mb=2000) as pool:
+                heavy = pool.check_detailed("Heavy", "set_option maxRecDepth 1000000\nset_option maxHeartbeats 0\n"
+                                            "theorem t : (List.replicate 1500000 1).length = 1500000 := by decide",
+                                            timeout=600)
+                after = pool.check_detailed("Small", "theorem s : 2 + 2 = 4 := by decide", timeout=300)
+            self.assertEqual(rule_gen_loop._infra_failure(heavy), "memory_limit", heavy)
+            self.assertTrue(after["ok"], after)                # a fresh worker, not the bloated one
+            # A cap below what Lean needs to start is stopped up front, not recorded file by file.
+            with lean_worker_pool.LeanWorkerPool(ws, 1, lean_bin="lean", env=dict(os.environ), memory_mb=800) as low:
+                with self.assertRaises(SystemExit):
+                    rule_gen_loop._check_memory_cap(low, low, [], 800)
+
 
 if __name__ == "__main__":
     unittest.main()

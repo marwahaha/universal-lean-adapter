@@ -59,11 +59,20 @@ class LeanStageTest(unittest.TestCase):
             self.assertEqual(new_env["OTHER"], "x")
             self.assertEqual(new_env["LEAN_SYSROOT"], str(local_tc))
 
-            # A second job reuses the copy (no re-copy: a change to the source is not picked up).
-            (lib / "Mathlib.olean").write_bytes(b"changed")
-            again_bin, again_env = lean_stage.stage_env(str(tc / "bin" / "lean"), env, stage, keep=[str(build)])
+            # A second job reuses the copy.
+            with patch.object(lean_stage, "_copy_tree", side_effect=AssertionError("copied again")):
+                again_bin, again_env = lean_stage.stage_env(str(tc / "bin" / "lean"), env, stage, keep=[str(build)])
             self.assertEqual((again_bin, again_env["LEAN_PATH"]), (new_bin, new_env["LEAN_PATH"]))
-            self.assertEqual((Path(lp[1]) / "Mathlib.olean").read_bytes(), b"m" * 50)
+
+            # The source changed (e.g. a new Mathlib cache): a fresh copy replaces the stale one.
+            (lib / "Mathlib.olean").write_bytes(b"changed")
+            os.utime(lib / "Mathlib.olean", ns=(1, 2_000_000_000_000_000_000))
+            _, fresh_env = lean_stage.stage_env(str(tc / "bin" / "lean"), env, stage, keep=[str(build)])
+            fresh_lib = Path(fresh_env["LEAN_PATH"].split(os.pathsep)[1])
+            self.assertNotEqual(fresh_lib, Path(lp[1]))
+            self.assertEqual((fresh_lib / "Mathlib.olean").read_bytes(), b"changed")
+            self.assertFalse(Path(lp[1]).exists())                     # stale copy removed
+            self.assertTrue(Path(new_bin).exists())                    # the toolchain copy is untouched
 
     def test_not_enough_space_leaves_everything_in_place(self):
         with tempfile.TemporaryDirectory() as td:
