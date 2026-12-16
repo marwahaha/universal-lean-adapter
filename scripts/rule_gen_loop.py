@@ -39,6 +39,7 @@ sys.path.insert(0, str(HERE))
 import corpus_source
 import fp_step0_graph
 import hf_push
+import lean_stage
 import lean_worker_pool
 import llm_api
 import pack_topo_tarballs
@@ -237,7 +238,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     for d in (mig_src, build_old, build_new, rulesets_dir, releases_dir, batches_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    rows, _ = load_graph_ordered(args.step0_dir)
+    rows, by_mod = load_graph_ordered(args.step0_dir)
     batches = make_doubling_batches(
         rows, args.batch_base_size,
         max_batch_size=args.max_batch_size, max_batches=args.max_batches,
@@ -252,6 +253,12 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     if own_pools:
         old_lean, old_env = lean_worker_pool.resolve_lean_env(args.old_ws, str(build_old))
         new_lean, new_env = lean_worker_pool.resolve_lean_env(args.new_ws, str(build_new))
+        if getattr(args, "stage_dir", None):
+            # Node-local copies of the toolchains and Mathlib (& co.): imports read local disk, not $SCRATCH.
+            old_lean, old_env = lean_stage.stage_env(old_lean, old_env, Path(args.stage_dir),
+                                                     keep=[str(build_old)], cwd=args.old_ws)
+            new_lean, new_env = lean_stage.stage_env(new_lean, new_env, Path(args.stage_dir),
+                                                     keep=[str(build_new)], cwd=args.new_ws)
         if old_pool is None:
             old_pool = lean_worker_pool.LeanWorkerPool(
                 args.old_ws, args.persistent_workers, lean_bin=old_lean, env=old_env,
@@ -319,6 +326,62 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         if use_sqsh:
             return sqsh_archive.read_text(rel)
         return (src_arg / rel).read_text(encoding="utf-8")
+
+    # --old-check lazy: a file is checked under from_v only when it fails under to_v (to tell "the
+    # upgrade broke it" from "it was already broken"). Its dependencies may then lack from_v .oleans
+    # (they passed to_v unchanged and were never compiled under from_v): build those on demand,
+    # dependencies first, once each (a per-module lock keeps two threads from building the same one).
+    old_locks: dict[str, threading.Lock] = {}
+    old_locks_guard = threading.Lock()
+    old_on_demand = [0]
+
+    def _build_old_one(m: str) -> None:
+        with old_locks_guard:
+            lk = old_locks.setdefault(m, threading.Lock())
+        with lk:
+            if old_status.get(m) is not None:
+                return
+            row = by_mod.get(m)
+            status = "blocked"
+            if row is not None and all(old_status.get(d) == "ok" for d in row.get("deps", ())):
+                try:
+                    text = _read_orig(row["path"])
+                except (OSError, KeyError, subprocess.SubprocessError):
+                    text = ""
+                if text:
+                    olean = build_old / (row["path"][:-len(".lean")] + ".olean")
+                    d = old_pool.check_detailed(m, text, timeout=args.timeout, olean=str(olean))
+                    if not d["ok"]:
+                        status = "error"
+                    elif "olean_written" in d:
+                        status = "ok" if d["olean_written"] else "olean_emit_failed"
+                    else:   # pools that cannot write .oleans (test fakes): separate emit
+                        root = src_arg
+                        if use_sqsh:
+                            root = staging_root / "old_on_demand"
+                            (root / row["path"]).parent.mkdir(parents=True, exist_ok=True)
+                            (root / row["path"]).write_text(text, encoding="utf-8")
+                        status = "ok" if emit_fn("old", root, row["path"])[0] else "olean_emit_failed"
+                    old_on_demand[0] += 1
+            old_status[m] = status
+
+    def _ensure_old(m: str) -> bool:
+        """True when `m` has a usable from_v .olean, building it (and missing ancestors) if needed."""
+        if old_status.get(m) is not None:
+            return old_status[m] == "ok"
+        need, stack, seen = [], [m], {m}
+        while stack:                       # iterative: dependency chains can be very deep
+            x = stack.pop()
+            if old_status.get(x) is not None:
+                continue
+            need.append(x)
+            for d in (by_mod.get(x) or {}).get("deps", ()):
+                if d not in seen:
+                    seen.add(d)
+                    stack.append(d)
+        for x in sorted(need, key=lambda x: (by_mod.get(x) or {}).get("topo_rank", -1)):
+            _build_old_one(x)
+        return old_status.get(m) == "ok"
 
     def _load_regression_sample(entry: dict) -> dict | None:
         try:
@@ -391,6 +454,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 sqsh_archive.extract_subset([r["path"] for r in work_items], batch_stage_dir)
                 batch_src_dir = batch_stage_dir
 
+            on_demand_before = old_on_demand[0]
             tracker = ProgressTracker(f"step1_2:{b_tag}", total=len(work_items), interval_s=15.0, heartbeat_s=30.0)
             tracker.start(detail=f"ruleset r_{current_ruleset_idx:03d}, {getattr(args, 'jobs', 1)} parallel jobs")
 
@@ -408,6 +472,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 "total": len(work_items),
                 "old_ok": 0,
                 "old_failed": 0,
+                "old_skipped": 0,       # passed to_v unchanged: from_v check not needed (--old-check lazy)
+                "old_on_demand": 0,     # from_v .oleans built for dependencies of files that needed one
                 "unchanged_ok": 0,
                 "fixed_by_rules": 0,
                 "fixed_by_llm": 0,
@@ -478,35 +544,14 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     tracker.end_item(mod)
                     tracker.step(1, item=mod, outcome=_OUTCOME_LABELS.get(status_str, status_str.replace("_", " ")))
 
-                with state_lock:
-                    bad_old_dep = next((d for d in row.get("deps", ()) if old_status.get(d) != "ok"), None)
-                if bad_old_dep or not orig_text:
+                if not orig_text:
                     with state_lock:
                         old_status[mod] = "blocked"
                         new_status[mod] = "blocked"
                         b_stats["old_failed"] += 1
                         b_stats["blocked"] += 1
-                    rec["blocked_by"] = bad_old_dep or "missing_file"
+                    rec["blocked_by"] = "missing_file"
                     _finalize("source_blocked")
-                    return
-
-                # Step 1: Compile with v4.33.1; only emit old .olean if imported downstream (in_degree > 0).
-                need_old_olean = getattr(args, "emit_all_old_oleans", False) or row.get("in_degree", 1) > 0
-                d_old = _check(old_pool, mod, orig_text, build_old / olean_rel if need_old_olean else None)
-                rec["lean_calls"] += d_old["lean_calls"]
-                rec["kernel_wall_s"] += d_old["kernel_wall_s"]
-                rec["heartbeats"] += d_old["heartbeats"]
-                if not d_old["ok"]:
-                    infra = _infra_failure(d_old)
-                    st_old = f"source_{infra}" if infra else "source_error"
-                    with state_lock:
-                        old_status[mod] = "error"
-                        new_status[mod] = st_old
-                        b_stats["old_failed"] += 1
-                        if infra:
-                            b_stats[infra + "s"] += 1
-                    rec["old_errors"] = d_old["errors"][:5]
-                    _finalize(st_old)
                     return
 
                 def _olean_ok(d: dict, ver: str, root: Path) -> bool:
@@ -528,13 +573,51 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         rec.setdefault("olean_emit_failed", []).append(ver)
                     return bool(ok_e)
 
-                old_emit_ok = _olean_ok(d_old, "old", batch_src_dir) if need_old_olean else True
+                def _old_check() -> bool:
+                    """Check the original under from_v (dependencies' from_v .oleans built on demand).
+                    True if it compiles; otherwise the file is finalized here."""
+                    bad_old_dep = next((d for d in row.get("deps", ()) if not _ensure_old(d)), None)
+                    if bad_old_dep:
+                        with state_lock:
+                            old_status[mod] = "blocked"
+                            new_status[mod] = "blocked"
+                            b_stats["old_failed"] += 1
+                            b_stats["blocked"] += 1
+                        rec["blocked_by"] = bad_old_dep
+                        _finalize("source_blocked")
+                        return False
+                    # Only write the from_v .olean if something imports this file.
+                    need_old_olean = getattr(args, "emit_all_old_oleans", False) or row.get("in_degree", 1) > 0
+                    d_old = _check(old_pool, mod, orig_text, build_old / olean_rel if need_old_olean else None)
+                    rec["lean_calls"] += d_old["lean_calls"]
+                    rec["kernel_wall_s"] += d_old["kernel_wall_s"]
+                    rec["heartbeats"] += d_old["heartbeats"]
+                    if not d_old["ok"]:
+                        infra = _infra_failure(d_old)
+                        st_old = f"source_{infra}" if infra else "source_error"
+                        with state_lock:
+                            old_status[mod] = "error"
+                            new_status[mod] = st_old
+                            b_stats["old_failed"] += 1
+                            if infra:
+                                b_stats[infra + "s"] += 1
+                        rec["old_errors"] = d_old["errors"][:5]
+                        _finalize(st_old)
+                        return False
+                    old_emit_ok = _olean_ok(d_old, "old", batch_src_dir) if need_old_olean else True
+                    with state_lock:
+                        # Without its old .olean, dependents cannot compile under v4.33.1 -> block them.
+                        old_status[mod] = "ok" if old_emit_ok else "olean_emit_failed"
+                        b_stats["old_ok"] += 1
+                        if not old_emit_ok:
+                            b_stats["olean_emit_failed"] += 1
+                    return True
+
+                eager_old = getattr(args, "old_check", "lazy") == "eager"
+                if eager_old and not _old_check():
+                    return
+
                 with state_lock:
-                    # Without its old .olean, dependents cannot compile under v4.33.1 -> block them.
-                    old_status[mod] = "ok" if old_emit_ok else "olean_emit_failed"
-                    b_stats["old_ok"] += 1
-                    if not old_emit_ok:
-                        b_stats["olean_emit_failed"] += 1
                     bad_new_dep = next((d for d in row.get("deps", ()) if new_status.get(d) != "ok"), None)
 
                 if bad_new_dep:
@@ -582,6 +665,9 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     _finalize(status_str if emit_ok else "olean_emit_failed")
 
                 if d_unch["ok"]:
+                    if not eager_old:
+                        with state_lock:
+                            b_stats["old_skipped"] += 1
                     _succeed(orig_text, "unchanged_ok", "unchanged", d_unch)
                     return
                 infra = _infra_failure(d_unch)
@@ -595,6 +681,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     rec["new_errors"] = d_unch["errors"][:5]
                     _finalize(infra)
                     return
+                if not eager_old and not _old_check():
+                    return                       # the original was already broken (or blocked) under from_v
                 with state_lock:
                     b_stats["broken_new"] += 1   # compiles under from_v, breaks unchanged under to_v
 
@@ -728,6 +816,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 if batch_stage_dir is not None and not getattr(args, "keep_staged_src", False):
                     shutil.rmtree(batch_stage_dir, ignore_errors=True)
 
+            b_stats["old_on_demand"] = old_on_demand[0] - on_demand_before
             batch_logs.sort(key=lambda r: (r.get("topo_rank", 0), r["module"]))
 
             # Step 3: Build ruleset r_i using rule_gen LLM ONLY if r_{i-1} failed on >=1 file in b_i.
@@ -885,7 +974,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                                    if b_stats["broken_new"] else None)
             s = b_stats
             log_line("rule_gen_loop", f"[{b_tag}] results: {s['total']} files | {args.from_v} ok {s['old_ok']}, "
-                     f"failed {s['old_failed']} | no change needed {s['unchanged_ok']} | broke under {args.to_v} "
+                     f"failed {s['old_failed']}, not needed {s['old_skipped']} | no change needed {s['unchanged_ok']} | broke under {args.to_v} "
                      f"{s['broken_new']}: fixed by rules {s['fixed_by_rules']}, by LLM {s['fixed_by_llm']}, "
                      f"deferred {s['deferred']}, blocked {s['blocked']}, failed {s['failed']} | timeouts {s['timeouts']}, "
                      f"worker crashes {s['worker_failures']} | hit rate "
@@ -1033,6 +1122,12 @@ def main():
                     help="Ask the rule-gen LLM again (with feedback) when its ruleset does not raise the resolution rate")
     ap.add_argument("-j", "--jobs", type=int, default=8, help="Parallel workers per topological depth level")
     ap.add_argument("--persistent-workers", type=int, default=8)
+    ap.add_argument("--stage-dir", type=Path, default=None,
+                    help="node-local directory to copy the Lean toolchains and library .oleans to before "
+                         "starting workers (skipped if there is not enough space)")
+    ap.add_argument("--old-check", choices=("lazy", "eager"), default="lazy",
+                    help="lazy (default): check a file under --from only when it fails under --to, "
+                         "building dependencies' --from .oleans on demand; eager: check every file")
     ap.add_argument("--emit-all-old-oleans", action="store_true",
                     help="Also emit v4.33.1 .olean files for leaf modules (in_degree == 0)")
     ap.add_argument("--skip-new-leaf-oleans", action="store_true",

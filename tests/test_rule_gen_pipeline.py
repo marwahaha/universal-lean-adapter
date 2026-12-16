@@ -499,7 +499,7 @@ class RobustnessTests(unittest.TestCase):
             fixer_calls = []
             out_dir = root / "out"
             summary = rule_gen_loop.run_loop(
-                _make_args(step0_out, src, out_dir, root, batch_base_size=3, max_batch_size=3),
+                _make_args(step0_out, src, out_dir, root, batch_base_size=3, max_batch_size=3, old_check="eager"),
                 fixer_client=SimpleNamespace(chat=lambda m: fixer_calls.append(m) or _llm_resp("x")),
                 rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp("{}")),
                 old_pool=InfraPool("v4.33.1"), new_pool=InfraPool("v4.34.0"),
@@ -539,8 +539,9 @@ class RobustnessTests(unittest.TestCase):
 
             out_dir = root / "out"
             summary = rule_gen_loop.run_loop(
-                _make_args(step0_out, src, out_dir, root), fixer_client=_NO_LLM, rulegen_client=_NO_LLM,
-                old_pool=WritingPool("v4.33.1"), new_pool=WritingPool("v4.34.0"), emit_fn=no_emit)
+                _make_args(step0_out, src, out_dir, root, old_check="eager"), fixer_client=_NO_LLM,
+                rulegen_client=_NO_LLM, old_pool=WritingPool("v4.33.1"), new_pool=WritingPool("v4.34.0"),
+                emit_fn=no_emit)
             st = _statuses(out_dir)
             self.assertEqual((st["Definitions.D1"], st["Solutions.S1"]), (["unchanged_ok"], ["unchanged_ok"]))
             # D1 has a dependent: both versions write its .olean; S1 is a leaf: only the new one.
@@ -557,6 +558,45 @@ class RobustnessTests(unittest.TestCase):
             st2 = _statuses(out2)
             self.assertEqual(st2["Definitions.D1"], ["olean_emit_failed"])
             self.assertEqual(st2["Solutions.S1"], ["blocked"])
+
+    def test_lazy_old_check_skips_passing_files_and_builds_old_deps_on_demand(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+            # D1 passes v4.34 as is; S1 (imports D1) breaks; S2 (imports D1) was already broken in 4.33.
+            (src / "Definitions" / "D1.lean").write_text("def d1 := 1\n")
+            (src / "Solutions" / "S1.lean").write_text("import Definitions.D1\ndef s1 := OldApi\n")
+            (src / "Solutions" / "S2.lean").write_text("import Definitions.D1\ndef s2 := OldApi BROKEN_OLD\n")
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+            old_checks, fixed = [], []
+
+            class CountingPool(FakePool):
+                def check_detailed(self, module, text, olean=None, **kw):
+                    if self.version == "v4.33.1":
+                        old_checks.append(module)
+                    return super().check_detailed(module, text, **kw)
+
+            def fixer(m):
+                fixed.append(1)
+                return _llm_resp("```lean\nimport Definitions.D1\ndef s1 := NewApi\n```")
+
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root, batch_base_size=4, max_batch_size=4),
+                fixer_client=SimpleNamespace(chat=fixer), rulegen_client=_NO_LLM,
+                old_pool=CountingPool("v4.33.1"), new_pool=CountingPool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1))
+            st = _statuses(out_dir)
+            self.assertEqual(st["Definitions.D1"], ["unchanged_ok"])
+            self.assertEqual(st["Solutions.S1"][-1], "fixed_by_llm")
+            self.assertEqual(st["Solutions.S2"], ["source_error"])          # no LLM for an already-broken file
+            self.assertEqual(len(fixed), 1)
+            # D1 was compiled under 4.33 exactly once (on demand, for S1/S2), S1 and S2 once each.
+            self.assertEqual(sorted(old_checks), ["Definitions.D1", "Solutions.S1", "Solutions.S2"])
+            by_level = {b["level"]: b for b in summary["batches"]}
+            self.assertEqual(by_level[0]["old_skipped"], 1)
+            self.assertEqual(sum(b["old_on_demand"] for b in summary["batches"]), 1)
+            self.assertEqual(sum(b["broken_new"] for b in summary["batches"]), 1)   # S1 only
 
     def test_deferred_file_retried_in_next_batch_of_same_level(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -638,7 +678,7 @@ class RobustnessTests(unittest.TestCase):
             # Old-side emit failure blocks dependents at the source stage.
             out2 = root / "out2"
             rule_gen_loop.run_loop(
-                _make_args(step0_out, src, out2, root),
+                _make_args(step0_out, src, out2, root, old_check="eager"),
                 fixer_client=SimpleNamespace(chat=lambda m: None),
                 rulegen_client=SimpleNamespace(chat=lambda m: None),
                 old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),

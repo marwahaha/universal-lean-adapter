@@ -98,6 +98,9 @@ Key flags for `rule_gen_loop.py`:
 - `--hf-repo ID` / `--hf-private`: publish each batch to a Hugging Face dataset repo (public unless `--hf-private`; see above).
 - `--resume`: continue an interrupted run from `OUT/loop_state.json` (written after every batch) instead of wiping `r_000`; refuses to resume if batch parameters changed.
 - LLM failures (HTTP errors, dropped connections, malformed JSON) are retried with `Retry-After`-aware backoff and then recorded per file (`llm_error`) rather than aborting the run. LLM-generated `custom_fixers_NNN.py` and regex rules run isolated (subprocess, scrubbed env, timeout).
+- `--old-check {lazy,eager}`: `lazy` (default) checks a file under `v4.33.1` only when it fails under `v4.34.0` (to tell "the upgrade broke it" from "it was already broken"); dependencies' `v4.33.1` `.olean`s are then built on demand. `eager` checks every file under both versions. Batch summaries count `old_skipped` and `old_on_demand`.
+- `--stage-dir DIR`: copy each toolchain and the read-only library `.olean`s (Mathlib & co.) to node-local `DIR` once per node (`scripts/lean_stage.py`), so imports read local disk instead of `$SCRATCH`. `rule_gen_loop.slurm` sets it to `${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/lean-stage-$USER` (`STAGE_DIR=` to disable); skipped if there is not enough space.
+- Persistent workers write each passing file's `.olean` themselves (no second `lean -o` compile), and files with the same imports are checked back to back so workers reuse loaded environments. Timeouts and worker crashes are counted separately (`timeouts`, `worker_failures`) and never sent to the LLM.
 - `--skip-new-leaf-oleans`: skip emitting `v4.34.0` `.olean`s for leaf modules (`in_degree == 0`) during rule-discovery runs (old `v4.33.1` leaf `.olean`s are already skipped unless `--emit-all-old-oleans` is set).
 
 Outputs under `out/rule_gen_v434/`:

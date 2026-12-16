@@ -49,6 +49,8 @@ ELAN_DIR="${ELAN_DIR:-$SCRATCH/.elan}"                            # TODO: elan i
 OVERLAY="${OVERLAY:-$SCRATCH/envs/overlay-15GB-500K.ext3}"
 SIF="${SIF:-/share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif}"
 HF_REPO="${HF_REPO:-}"                                            # optional: Hugging Face dataset repo id (public)
+# Node-local copy of the toolchains + Mathlib .oleans (lean_stage.py); set STAGE_DIR= (empty) to read them from $SCRATCH.
+STAGE_DIR="${STAGE_DIR-${SLURM_TMPDIR:-${TMPDIR:-/tmp}}/lean-stage-$USER}"
 
 [ "${1:-}" = "--" ] && shift
 EXTRA_ARGS=("$@")
@@ -91,6 +93,11 @@ if [ -n "$DATASET_SQSH" ] && [ -f "$DATASET_SQSH.source.json" ]; then
     CMD+=(--source-info "$DATASET_SQSH.source.json")
 elif [ -n "$DATASET_SQSH" ]; then
     echo "WARNING: $DATASET_SQSH.source.json missing: the Formalpedia commit will not be recorded"
+fi
+if [ -n "$STAGE_DIR" ]; then
+    mkdir -p "$STAGE_DIR"
+    BIND_ARGS+=(--bind "$STAGE_DIR")      # visible inside the container at the same path
+    CMD+=(--stage-dir "$STAGE_DIR")
 fi
 if [ -n "$HF_REPO" ]; then
     CMD+=(--hf-repo "$HF_REPO")
