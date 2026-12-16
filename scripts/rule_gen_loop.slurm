@@ -61,11 +61,14 @@ if [ -z "${STAGE_DIR+x}" ]; then
 fi
 PERSISTENT_WORKERS="${PERSISTENT_WORKERS:-8}"
 CPUS="${SLURM_CPUS_PER_TASK:-16}"
-# Per-worker memory cap (MB, `lean -M`): 3/4 of the job's memory shared by both pools' workers, so one huge
-# file is recorded as "memory_limit" instead of the job being OOM-killed. WORKER_MEMORY_MB=0 turns it off.
+N_LAB_WORKERS=0
+if [ -n "${LAB_BUCKET:-}" ]; then N_LAB_WORKERS="${LAB_WORKERS:-2}"; fi
+# Per-worker memory cap (MB, `lean -M`, measured on resident memory incl. mapped Mathlib .oleans): the job's
+# memory minus 16 GB for the Python loop, shared by both pools' workers, so one huge file is recorded as
+# "memory_limit" instead of the job being OOM-killed. WORKER_MEMORY_MB=0 turns it off.
 if [ -z "${WORKER_MEMORY_MB:-}" ]; then
     if [ -n "${SLURM_MEM_PER_NODE:-}" ]; then
-        WORKER_MEMORY_MB=$(( SLURM_MEM_PER_NODE * 3 / 4 / (2 * PERSISTENT_WORKERS) ))
+        WORKER_MEMORY_MB=$(( (SLURM_MEM_PER_NODE - 16384) / (2 * PERSISTENT_WORKERS + N_LAB_WORKERS) ))
     else
         WORKER_MEMORY_MB=0
     fi
@@ -127,6 +130,17 @@ if [ -n "$HF_REPO" ]; then
 fi
 if [ ${#EXTRA_ARGS[@]} -gt 0 ]; then
     CMD+=("${EXTRA_ARGS[@]}")
+fi
+# LAB_BUCKET=b: stream without the LLM (publish what passes; broken files go to OUT/broken.jsonl) and run
+# scripts/rule_lab.py next to it, which turns every b broken files into verified rules that the streamer
+# picks up at its next batch.
+if [ -n "${LAB_BUCKET:-}" ]; then
+    CMD+=(--no-llm --watch-ruleset "$OUT_DIR/lab/current")
+    LAB_CMD=(python3 "$REPO/scripts/rule_lab.py" --run-dir "$OUT_DIR" --src "$SRC_CORPUS" --new-ws "$NEW_WS"
+             --secrets "$SECRETS" --profile "${LAB_PROFILE:-rule_gen}" --bucket-size "$LAB_BUCKET" --watch
+             --workers "${LAB_WORKERS:-2}" --worker-memory-mb "$WORKER_MEMORY_MB" --worker-threads "$WORKER_THREADS")
+    if [ -n "$STAGE_DIR" ]; then LAB_CMD+=(--stage-dir "$STAGE_DIR"); fi
+    CMD=(bash "$REPO/scripts/run_with_lab.sh" "${#LAB_CMD[@]}" "${LAB_CMD[@]}" "${CMD[@]}")
 fi
 echo "Starting rule-gen-update job: step0=$STEP0_DIR sqsh=${DATASET_SQSH:-none} out=$OUT_DIR hf=${HF_REPO:-off}"
 echo "Lean workers: $PERSISTENT_WORKERS per version, memory cap ${WORKER_MEMORY_MB} MB, $WORKER_THREADS thread(s) each; stage dir ${STAGE_DIR:-off}"

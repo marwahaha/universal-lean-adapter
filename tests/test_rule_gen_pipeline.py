@@ -488,6 +488,45 @@ class RobustnessTests(unittest.TestCase):
         self.assertEqual(pool.slots[1].lean_args, ("-M", "8000", "-j", "3"))
         self.assertEqual(lean_worker_pool.LeanWorkerPool(Path("."), 1, lean_bin="lean", env={}).slots[0].lean_args, ())
 
+    def test_memory_cap_hit_is_retried_on_a_fresh_worker_and_full_workers_restart(self):
+        from unittest.mock import patch
+        import lean_worker_pool
+        mem_err = {"ok": False, "errors": ["3:8: (kernel) excessive memory consumption detected"],
+                   "kernel_wall_s": 1.0, "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
+        ok = {"ok": True, "errors": [], "kernel_wall_s": 1.0, "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
+        pool = lean_worker_pool.LeanWorkerPool(Path("."), 1, lean_bin="lean", env={}, memory_mb=10000)
+        slot = pool.slots[0]
+        fake_proc = lambda: SimpleNamespace(poll=lambda: None, pid=1, kill=lambda: None, wait=lambda timeout=None: 0)
+        replies = []
+
+        def fake_request(*a, **k):
+            d = dict(replies.pop(0))
+            if lean_worker_pool._hit_memory_cap(d):
+                slot._proc = None                   # the real _request kills the worker
+            else:
+                slot._proc = slot._proc or fake_proc()
+                slot._served += 1
+            return d
+
+        with patch.object(slot, "_request", side_effect=fake_request), \
+                patch.object(lean_worker_pool, "_rss_mb", return_value=1000.0):
+            # A worker that served earlier files hits the cap: the file is re-run on a fresh one.
+            slot._proc, slot._served = fake_proc(), 3
+            replies[:] = [mem_err, ok]
+            d = pool.check_detailed("M", "x")
+            self.assertTrue(d["ok"] and d["memory_retry"])
+            self.assertEqual(d["lean_calls"], 2)
+            # A fresh worker hitting the cap: the file really needs more; no retry.
+            slot._proc, slot._served = None, 0
+            replies[:] = [mem_err]
+            self.assertEqual(rule_gen_loop._infra_failure(pool.check_detailed("M", "x")), "memory_limit")
+        with patch.object(slot, "_request", side_effect=fake_request), \
+                patch.object(lean_worker_pool, "_rss_mb", return_value=7000.0):
+            replies[:] = [ok]
+            pool.check_detailed("M", "x")              # 7000 MB > 60% of 10000: restarted afterwards
+            self.assertIsNone(slot._proc)
+        self.assertEqual(pool.memory_stats(), {"worker_recycles": 1, "memory_retries": 1})
+
     def test_fixer_search_replace_edits_and_truncated_replies(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

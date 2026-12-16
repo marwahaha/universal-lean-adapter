@@ -29,6 +29,24 @@ class FixerEditsTest(unittest.TestCase):
         _, probs = fixer_edits.apply_edits(SRC, [{"search": "nope", "replace": "x"}])
         self.assertIn("occurs 0 times", probs[0])
 
+    def test_line_hint_picks_one_of_repeated_texts_and_lines_do_not_shift(self):
+        # "  simp_old" is at lines 5 and 8. Edit 1 adds a line above both; edit 2 still means line 8.
+        new, probs = fixer_edits.apply_edits(SRC, [
+            {"line": 2, "search": "open Nat\n", "replace": "open Nat\nopen Real\n"},
+            {"line": 8, "search": "  simp_old", "replace": "  rfl"},
+        ])
+        self.assertEqual(probs, [])
+        self.assertIn("theorem t : 1 = 1 := by\n  simp_old\n", new)
+        self.assertTrue(new.endswith("theorem u : 2 = 2 := by\n  rfl\n"))
+        self.assertIn("open Nat\nopen Real\n", new)
+        _, probs = fixer_edits.apply_edits(SRC, [{"line": 40, "search": "  simp_old", "replace": "x"}])
+        self.assertIn("occurs 2 times (lines 5, 8), none at line 40", probs[0])
+        _, probs = fixer_edits.apply_edits(SRC, [{"search": "  simp_old", "replace": "x"}])
+        self.assertIn("(lines 5, 8; give `line` to pick one)", probs[0])
+        _, probs = fixer_edits.apply_edits(SRC, [{"search": "theorem t : 1 = 1", "replace": "a"},
+                                                 {"search": "t : 1 = 1 := by", "replace": "b"}])
+        self.assertIn("overlap", probs[0])
+
     def test_line_number_prefixes_copied_from_the_prompt_are_tolerated(self):
         new, probs = fixer_edits.apply_edits(SRC, [{"search": "7| theorem u : 2 = 2 := by\n8|   simp_old",
                                                     "replace": "7| theorem u : 2 = 2 := by\n8|   rfl"}])

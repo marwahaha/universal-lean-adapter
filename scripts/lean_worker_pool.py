@@ -68,6 +68,26 @@ def resolve_lean_env(ws: Path, extra_lean_path: str = "", *, read_only_workspace
 
 # Lean's error when a process goes over its `-M` memory cap.
 MEMORY_LIMIT_MSG = "excessive memory consumption"
+# `-M` is checked against the worker's resident memory, which includes the mapped .oleans of every cached
+# import environment. A worker past this share of its cap is restarted before its next file, so a file is
+# not failed because of what earlier files loaded.
+RECYCLE_FRACTION = 0.6
+
+
+def _rss_mb(pid: int) -> float | None:
+    """Resident memory of a process in MB (Linux /proc; None elsewhere)."""
+    try:
+        with open(f"/proc/{pid}/status") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024.0
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def _hit_memory_cap(d: dict) -> bool:
+    return any(MEMORY_LIMIT_MSG in str(e) for e in d.get("errors") or [])
 
 
 class _WorkerSlot:
@@ -76,6 +96,12 @@ class _WorkerSlot:
     def __init__(self, lean_bin: str, ws: Path, env: dict, lean_args: tuple[str, ...] = ()):
         self.lean_bin = lean_bin
         self.lean_args = tuple(lean_args)
+        self.memory_mb = 0
+        if "-M" in self.lean_args:
+            self.memory_mb = int(self.lean_args[self.lean_args.index("-M") + 1])
+        self._served = 0              # requests answered by the current process
+        self.recycled = 0             # restarts because the process neared its memory cap
+        self.memory_retries = 0       # files re-run on a fresh worker after a memory-cap hit
         self.ws = ws
         self.env = env
         self.lock = threading.Lock()
@@ -87,6 +113,7 @@ class _WorkerSlot:
         self._next_id = 0
 
     def _spawn(self):
+        self._served = 0
         self._lines = queue.Queue()
         self._stderr_tail = []
         self._proc = subprocess.Popen(
@@ -141,75 +168,97 @@ class _WorkerSlot:
     def check_detailed(self, module: str, text: str, header_key: str, *,
                        timeout: float = 900, reset_cache: bool = False, olean: str | None = None) -> dict:
         with self.lock:
-            if self._proc is None or self._proc.poll() is not None:
-                self._spawn()
-            t0 = time.monotonic()
-            self._next_id += 1
-            req_id = self._next_id
-            req = {"id": req_id, "module": module, "text": text, "reset_cache": reset_cache}
-            if olean:
-                req["olean"] = str(olean)   # worker writes the .olean itself when the file checks clean
-            payload = json.dumps(req, ensure_ascii=False)
-            try:
-                assert self._proc is not None and self._proc.stdin is not None
-                self._proc.stdin.write(payload + "\n")
-                self._proc.stdin.flush()
-                resp, strays = None, 0
-                stray_tail: list[str] = []      # e.g. `lean --run` printing why the worker failed to start
-                while True:
-                    raw = self._lines.get(timeout=max(0.0, t0 + timeout - time.monotonic()))
-                    if raw is None:
-                        break
-                    resp = self._match(raw, req_id, module)
-                    if resp is not None:
-                        break
-                    # stray stdout (e.g. IO output of the checked file) or a stale response:
-                    # skip it rather than shift every later response by one
-                    strays += 1
-                    stray_tail = (stray_tail + [raw.strip()[:300]])[-3:]
-                    if strays > MAX_STRAY_LINES:
-                        self._kill()
-                        return {"ok": False, "errors": [f"worker protocol desync: {raw[:200]}"],
-                                "kernel_wall_s": round(time.monotonic() - t0, 3),
-                                "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
-            except queue.Empty:
-                elapsed = round(time.monotonic() - t0, 3)
-                self._kill()
-                return {"ok": False, "errors": ["timeout"], "kernel_wall_s": elapsed,
-                        "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
-            except (OSError, BrokenPipeError):
-                elapsed = round(time.monotonic() - t0, 3)
-                tail = " | ".join(self._stderr_tail[-5:])
-                self._kill()
-                msg = f"worker crashed: {tail}" if tail else "worker crashed"
-                return {"ok": False, "errors": [msg[:500]], "kernel_wall_s": elapsed,
-                        "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
+            fresh = self._proc is None or self._proc.poll() is not None or self._served == 0
+            d = self._request(module, text, header_key, timeout=timeout, reset_cache=reset_cache, olean=olean)
+            if self.memory_mb and not fresh and _hit_memory_cap(d):
+                # Likely memory held for earlier files (the failed process was killed): only a cap hit
+                # on a fresh worker means the file itself needs more.
+                self.memory_retries += 1
+                d2 = self._request(module, text, header_key, timeout=timeout, reset_cache=reset_cache, olean=olean)
+                d2["lean_calls"] += d["lean_calls"]
+                d2["kernel_wall_s"] = round(d2["kernel_wall_s"] + d["kernel_wall_s"], 3)
+                d2["memory_retry"] = True
+                d = d2
+            if self.memory_mb and self._proc is not None:
+                rss = _rss_mb(self._proc.pid)
+                if rss is not None and rss > RECYCLE_FRACTION * self.memory_mb:
+                    self.recycled += 1
+                    self._kill()
+            return d
 
+    def _request(self, module: str, text: str, header_key: str, *,
+                 timeout: float = 900, reset_cache: bool = False, olean: str | None = None) -> dict:
+        """One request to the worker process; the caller holds self.lock."""
+        if self._proc is None or self._proc.poll() is not None:
+            self._spawn()
+        t0 = time.monotonic()
+        self._next_id += 1
+        req_id = self._next_id
+        req = {"id": req_id, "module": module, "text": text, "reset_cache": reset_cache}
+        if olean:
+            req["olean"] = str(olean)   # worker writes the .olean itself when the file checks clean
+        payload = json.dumps(req, ensure_ascii=False)
+        try:
+            assert self._proc is not None and self._proc.stdin is not None
+            self._proc.stdin.write(payload + "\n")
+            self._proc.stdin.flush()
+            resp, strays = None, 0
+            stray_tail: list[str] = []      # e.g. `lean --run` printing why the worker failed to start
+            while True:
+                raw = self._lines.get(timeout=max(0.0, t0 + timeout - time.monotonic()))
+                if raw is None:
+                    break
+                resp = self._match(raw, req_id, module)
+                if resp is not None:
+                    break
+                # stray stdout (e.g. IO output of the checked file) or a stale response:
+                # skip it rather than shift every later response by one
+                strays += 1
+                stray_tail = (stray_tail + [raw.strip()[:300]])[-3:]
+                if strays > MAX_STRAY_LINES:
+                    self._kill()
+                    return {"ok": False, "errors": [f"worker protocol desync: {raw[:200]}"],
+                            "kernel_wall_s": round(time.monotonic() - t0, 3),
+                            "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
+        except queue.Empty:
             elapsed = round(time.monotonic() - t0, 3)
-            if raw is None:
-                tail = " | ".join([*stray_tail, *self._stderr_tail[-5:]])
-                self._kill()
-                msg = f"worker exited unexpectedly: {tail}" if tail else "worker exited unexpectedly"
-                return {"ok": False, "errors": [msg[:500]], "kernel_wall_s": elapsed,
-                        "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
+            self._kill()
+            return {"ok": False, "errors": ["timeout"], "kernel_wall_s": elapsed,
+                    "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
+        except (OSError, BrokenPipeError):
+            elapsed = round(time.monotonic() - t0, 3)
+            tail = " | ".join(self._stderr_tail[-5:])
+            self._kill()
+            msg = f"worker crashed: {tail}" if tail else "worker crashed"
+            return {"ok": False, "errors": [msg[:500]], "kernel_wall_s": elapsed,
+                    "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
 
-            self.last_header = header_key
-            ok = resp.get("status") == "ok" and not resp.get("errors")
-            errs = [str(e)[:500] for e in resp.get("errors", [])]
-            if any(MEMORY_LIMIT_MSG in e for e in errs):
-                # Over the `-M` cap. The process keeps that memory, so every later file would fail the
-                # same way: restart the worker (the next request spawns a fresh one).
-                self._kill()
-            return {
-                "ok": ok,
-                "errors": errs,
-                "kernel_wall_s": elapsed,
-                "lean_calls": 1,
-                "cache_hit": bool(resp.get("cache_hit")),
-                "heartbeats": int(resp.get("heartbeats", 0)),
-                **({"olean_written": bool(resp.get("olean_written")), "olean_error": resp.get("olean_error")}
-                   if olean else {}),
-            }
+        elapsed = round(time.monotonic() - t0, 3)
+        if raw is None:
+            tail = " | ".join([*stray_tail, *self._stderr_tail[-5:]])
+            self._kill()
+            msg = f"worker exited unexpectedly: {tail}" if tail else "worker exited unexpectedly"
+            return {"ok": False, "errors": [msg[:500]], "kernel_wall_s": elapsed,
+                    "lean_calls": 1, "cache_hit": False, "heartbeats": 0}
+
+        self.last_header = header_key
+        self._served += 1
+        ok = resp.get("status") == "ok" and not resp.get("errors")
+        errs = [str(e)[:500] for e in resp.get("errors", [])]
+        if any(MEMORY_LIMIT_MSG in e for e in errs):
+            # Over the `-M` cap. The process keeps that memory, so every later file would fail the
+            # same way: restart the worker (the next request spawns a fresh one).
+            self._kill()
+        return {
+            "ok": ok,
+            "errors": errs,
+            "kernel_wall_s": elapsed,
+            "lean_calls": 1,
+            "cache_hit": bool(resp.get("cache_hit")),
+            "heartbeats": int(resp.get("heartbeats", 0)),
+            **({"olean_written": bool(resp.get("olean_written")), "olean_error": resp.get("olean_error")}
+               if olean else {}),
+        }
 
     @staticmethod
     def _match(raw: str, req_id: int, module: str) -> dict | None:
@@ -267,6 +316,11 @@ class LeanWorkerPool:
         self.slots = [_WorkerSlot(lean_bin, ws, env, self.lean_args) for _ in range(num_workers)]
         self._rr = 0
         self._rr_lock = threading.Lock()
+
+    def memory_stats(self) -> dict:
+        """Totals since the pool started: restarts near the memory cap, files retried after a cap hit."""
+        return {"worker_recycles": sum(sl.recycled for sl in self.slots),
+                "memory_retries": sum(sl.memory_retries for sl in self.slots)}
 
     def _pick_slot(self, header_key: str) -> _WorkerSlot:
         preferred = zlib.crc32(header_key.encode("utf-8")) % len(self.slots)

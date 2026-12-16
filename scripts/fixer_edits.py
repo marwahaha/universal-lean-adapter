@@ -6,9 +6,10 @@ prompt is huge and the reply is cut off at max_tokens. Instead:
 
   * the prompt holds the compiler errors and the file: whole (numbered) if it is small, otherwise
     its import/open/namespace lines plus numbered windows around each error, capped in size;
-  * the model replies with JSON {"edits": [{"search": "...", "replace": "..."}]}: exact snippets of
+  * the model replies with JSON {"edits": [{"line": N, "search": "...", "replace": "..."}]}: exact snippets of
     the current file and their replacements;
-  * apply_edits() applies them in order; each `search` must occur exactly once.
+  * apply_edits() locates each in the file as shown and applies them; a `search` must occur once, or
+    carry a `line` hint picking one of its occurrences.
 
 The result then goes through the loop's usual checks (forbidden constructs, unchanged statements,
 full compile). A reply that is a ```lean block with a whole file is still accepted for small files.
@@ -30,12 +31,14 @@ SYSTEM = (
     "Fix the compiler errors with small, local edits. Never change a theorem/lemma/def statement, and "
     "never add `sorry`, `admit`, `axiom` or `native_decide`.\n\n"
     "Reply with ONLY a JSON object:\n"
-    '{{"edits": [{{"search": "<exact text copied from the current file>", "replace": "<new text>"}}]}}\n'
+    '{{"edits": [{{"line": <line number where `search` starts>, "search": "<exact text copied from the file>", '
+    '"replace": "<new text>"}}]}}\n'
     "Rules for each edit:\n"
-    "- `search` is copied verbatim from the file (WITHOUT the line-number prefix like `123| `), "
-    "whitespace included, and occurs exactly once in the file: include a neighbouring line if needed.\n"
+    "- `search` is copied verbatim from the file (WITHOUT the line-number prefix like `123| `), whitespace "
+    "included. `line` is the number shown in front of its first line; it picks the right place when the "
+    "same text occurs more than once.\n"
     "- Keep `search` short: the lines you change plus at most a line of context.\n"
-    "- Edits are applied in order to the current file; do not overlap them.\n"
+    "- All edits refer to the file as shown (line numbers do not shift between edits); they must not overlap.\n"
     "Think briefly; the answer is the JSON object, nothing else."
 )
 
@@ -110,10 +113,23 @@ def _strip_numbers(s: str) -> str:
     return s
 
 
+LINE_SLACK = 3      # a `line` hint may be off by this many lines
+
+
+def _starts(text: str, search: str) -> list[int]:
+    out, i = [], text.find(search)
+    while i >= 0:
+        out.append(i)
+        i = text.find(search, i + 1)
+    return out
+
+
 def apply_edits(text: str, edits: list) -> tuple[str, list[str]]:
-    """Apply search/replace edits in order. Returns (new text, problems); on any problem the text is
-    returned unchanged (a partial patch would be misleading to compile)."""
-    out, problems = text, []
+    """Apply search/replace edits, all located in the original `text` (so line hints stay valid), then
+    applied bottom-up. A `search` must occur once, or several times with a `line` hint naming the
+    occurrence (start line, within LINE_SLACK). Returns (new text, problems); on any problem the text
+    is returned unchanged (a partial patch would be misleading to compile)."""
+    problems, spans = [], []
     for i, e in enumerate(edits, 1):
         if not isinstance(e, dict) or not isinstance(e.get("search"), str) or not isinstance(e.get("replace"), str):
             problems.append(f"edit {i}: needs string fields `search` and `replace`")
@@ -122,17 +138,40 @@ def apply_edits(text: str, edits: list) -> tuple[str, list[str]]:
         if not search:
             problems.append(f"edit {i}: empty `search`")
             continue
-        n = out.count(search)
-        if n == 0:                     # tolerate copied line-number prefixes
+        starts = _starts(text, search)
+        if not starts:                 # tolerate copied line-number prefixes
             alt = _strip_numbers(search)
-            if alt != search and out.count(alt) == 1:
-                search, replace, n = alt, _strip_numbers(replace), 1
-        if n != 1:
-            problems.append(f"edit {i}: `search` occurs {n} times in the file (must be exactly once): "
-                            f"{search[:120]!r}")
+            if alt != search:
+                search, replace, starts = alt, _strip_numbers(replace), _starts(text, alt)
+        try:
+            line = int(e["line"]) if e.get("line") is not None else None
+        except (TypeError, ValueError):
+            line = None
+        if len(starts) > 1 and line is not None:
+            dist = {p: abs(text.count("\n", 0, p) + 1 - line) for p in starts}
+            best = min(starts, key=dist.get)
+            if dist[best] <= LINE_SLACK and sum(1 for p in starts if dist[p] == dist[best]) == 1:
+                starts = [best]
+            else:
+                found = ", ".join(str(text.count("\n", 0, p) + 1) for p in starts[:8])
+                problems.append(f"edit {i}: `search` occurs {len(starts)} times (lines {found}), none at line {line}")
+                continue
+        if len(starts) != 1:
+            hint = "" if not starts else (" (lines " + ", ".join(str(text.count("\n", 0, p) + 1) for p in starts[:8])
+                                          + "; give `line` to pick one)")
+            problems.append(f"edit {i}: `search` occurs {len(starts)} times in the file{hint}: {search[:120]!r}")
             continue
-        out = out.replace(search, replace, 1)
-    return (text, problems) if problems else (out, [])
+        spans.append((starts[0], starts[0] + len(search), replace, i))
+    spans.sort()
+    for (a0, a1, _, ia), (b0, _, _, ib) in zip(spans, spans[1:]):
+        if b0 < a1:
+            problems.append(f"edits {ia} and {ib} overlap")
+    if problems:
+        return text, problems
+    out = text
+    for start, end, replace, _ in reversed(spans):
+        out = out[:start] + replace + out[end:]
+    return out, []
 
 
 def candidate_from_reply(text: str, reply: str, finish_reason: str | None = None,

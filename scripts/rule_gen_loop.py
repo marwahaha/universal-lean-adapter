@@ -21,6 +21,7 @@ import argparse
 import concurrent.futures as cf
 import difflib
 import gzip
+import hashlib
 import json
 import os
 import random
@@ -229,9 +230,12 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         max_batch_size=args.max_batch_size, max_batches=args.max_batches,
     )
 
-    if fixer_client is None:
+    # --no-llm: a pass that publishes what compiles unchanged or after the rules, and records every file
+    # still broken in OUT/broken.jsonl (input of scripts/rule_lab.py); no fixer, no rule synthesis.
+    use_llm = getattr(args, "llm", True)
+    if use_llm and fixer_client is None:
         fixer_client = llm_api.LLMClient(llm_api.load_endpoint(args.secrets, args.fixer_profile))
-    if rulegen_client is None:
+    if use_llm and rulegen_client is None:
         rulegen_client = llm_api.LLMClient(llm_api.load_endpoint(args.secrets, args.rulegen_profile))
 
     own_pools = old_pool is None or new_pool is None
@@ -284,6 +288,13 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     # [{"module", "path", "kind": unchanged|rules|llm, "errors"}] from b_1..b_{i-1} for regression tests.
     # Sources are loaded lazily at sampling time (original text, or the verified LLM fix for kind=llm).
     passing_history: list[dict] = []
+    watched_version = None    # VERSION of the --watch-ruleset dir adopted last
+    # Re-check pass (--no-llm): needs_fix / blocked files queued by level after the ruleset changed.
+    last_recheck_ruleset = 0                 # ruleset index of the last re-check (r_000: nothing to redo)
+    last_recheck_batch = 0                   # batch number at which it started
+    recheck_pending: dict[str, list[str]] = {}   # depth -> modules not yet queued
+    recheck_queue: list[list[str]] = []      # batches of modules of the current re-check depth
+    recheck_index = None                     # BrokenIndex of OUT/broken.jsonl while a re-check runs
     # Files the current ruleset failed on (repaired by the LLM, or still broken), carried across batches
     # until there are --min-rulegen-unresolved of them; then Step 3 synthesizes a ruleset from all of them.
     rulegen_pending: dict[str, list] = {"repairs": [], "unresolved": []}
@@ -307,6 +318,13 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         defer_counts, deferred_queue = st["defer_counts"], st["deferred_queue"]
         passing_history = st["passing_history"]
         rulegen_pending = st.get("rulegen_pending") or rulegen_pending
+        watched_version = st.get("watched_version")
+        last_recheck_ruleset = int(st.get("last_recheck_ruleset", 0))
+        last_recheck_batch = int(st.get("last_recheck_batch", 0))
+        recheck_pending = st.get("recheck_pending") or {}
+        recheck_queue = st.get("recheck_queue") or []
+        if recheck_pending or recheck_queue:
+            recheck_index = BrokenIndex(out_dir / "broken.jsonl")
         for i in range(1, completed + 1):
             bs = batches_dir / f"b_{i:03d}" / "batch_summary.json"
             if bs.is_file():
@@ -315,8 +333,19 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     elif getattr(args, "resume", False) and r0_dir.is_dir():
         log_line("rule_gen_loop", f"--resume: no {state_path.name}; starting at b_001 with existing r_000")
     else:
+        # Leftovers of an earlier run in this OUT (the rule lab, if any, waits for the new r_000).
+        shutil.rmtree(out_dir / "lab", ignore_errors=True)
+        (out_dir / GRAPH_STATUS).unlink(missing_ok=True)
+        (out_dir / "broken.jsonl").unlink(missing_ok=True)
         rule_engine.init_ruleset(r0_dir, mode=args.init_rules, from_v=args.from_v, to_v=args.to_v)
-        (out_dir / GRAPH_STATUS).unlink(missing_ok=True)      # from an earlier run in this OUT
+    adopt = getattr(args, "adopt_ruleset", None)
+    if adopt:
+        # Switch to a ruleset made elsewhere (e.g. scripts/rule_lab.py) for every batch from here on.
+        current_ruleset_idx += 1
+        dst = rulesets_dir / f"r_{current_ruleset_idx:03d}"
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(Path(adopt), dst, ignore=shutil.ignore_patterns("__pycache__"))
+        log_line("rule_gen_loop", f"adopted ruleset {adopt} as r_{current_ruleset_idx:03d}")
     current_ruleset = rulesets_dir / f"r_{current_ruleset_idx:03d}"
     if not current_ruleset.is_dir():
         raise FileNotFoundError(f"ruleset {current_ruleset} missing")
@@ -406,6 +435,11 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             "deferred_queue": deferred_queue,
             "passing_history": passing_history,
             "rulegen_pending": rulegen_pending,
+            "watched_version": watched_version,
+            "last_recheck_ruleset": last_recheck_ruleset,
+            "last_recheck_batch": last_recheck_batch,
+            "recheck_pending": recheck_pending,
+            "recheck_queue": recheck_queue,
             "formalpedia_commit": (formalpedia or {}).get("commit"),
         }) + "\n", encoding="utf-8")
         tmp.replace(state_path)
@@ -420,10 +454,52 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         # the next batch of the same level; when that level has no batches left they get a "level
         # retry" batch (only kept when a newer ruleset exists, see the end of the batch body).
         # defer_counts are capped by --max-deferrals, so retries terminate.
-        while plan_idx < len(batches) or deferred_queue:
+        while True:
+            new_version = _watched_ruleset(getattr(args, "watch_ruleset", None), watched_version, rulesets_dir,
+                                           current_ruleset_idx + 1)
+            if new_version:
+                watched_version = new_version
+                current_ruleset_idx += 1
+                current_ruleset = rulesets_dir / f"r_{current_ruleset_idx:03d}"
+                log_line("rule_gen_loop", f"picked up {new_version} from {args.watch_ruleset} as "
+                                          f"r_{current_ruleset_idx:03d}")
+            # Re-check (--no-llm): once the ruleset changed, at the next level boundary, the end, or after
+            # --recheck-every batches, go back over the needs_fix / blocked files level by level before
+            # streaming on. Safe between any two batches: no file depends on one of its own level.
+            if (not use_llm and getattr(args, "recheck", True) and not deferred_queue and not recheck_queue
+                    and not recheck_pending and current_ruleset_idx > last_recheck_ruleset
+                    and (plan_idx >= len(batches)
+                         or (plan_idx > 0 and _level(batches[plan_idx]) != _level(batches[plan_idx - 1]))
+                         or b_idx - last_recheck_batch >= max(1, getattr(args, "recheck_every", 10)))):
+                last_recheck_ruleset, last_recheck_batch = current_ruleset_idx, b_idx
+                cand: dict[str, list[str]] = defaultdict(list)
+                for m, st_m in new_status.items():
+                    if st_m in RECHECK_STATUSES and m in by_mod:
+                        cand[str(by_mod[m].get("depth", 0))].append(m)
+                if cand:
+                    recheck_pending = dict(cand)
+                    recheck_index = BrokenIndex(out_dir / "broken.jsonl")
+                    log_line("rule_gen_loop", f"re-check with r_{current_ruleset_idx:03d}: "
+                             f"{sum(map(len, cand.values()))} needs_fix / blocked file(s) in {len(cand)} level(s)")
+            while not recheck_queue and recheck_pending:
+                d_key = min(recheck_pending, key=int)
+                mods = sorted(recheck_pending.pop(d_key), key=lambda m: by_mod[m].get("topo_rank", 0))
+                # blocked files only once every dependency compiles (earlier levels of this re-check included)
+                eligible = [m for m in mods if new_status.get(m) == "needs_fix" or (
+                    new_status.get(m) == "blocked"
+                    and all(new_status.get(x) == "ok" for x in by_mod[m].get("deps", ())))]
+                size = max(args.batch_base_size, args.max_batch_size or 0)
+                recheck_queue = [eligible[i:i + size] for i in range(0, len(eligible), size)]
+            if recheck_index is not None and not recheck_queue and not recheck_pending:
+                recheck_index = None
+            is_recheck = bool(recheck_queue) and not deferred_queue
+            if not (is_recheck or plan_idx < len(batches) or deferred_queue):
+                break
             next_level = _level(batches[plan_idx]) if plan_idx < len(batches) else None
-            is_retry = bool(deferred_queue) and next_level != _level(deferred_queue)
-            if is_retry:
+            is_retry = not is_recheck and bool(deferred_queue) and next_level != _level(deferred_queue)
+            if is_recheck:
+                batch_rows = [by_mod[m] for m in recheck_queue.pop(0)]
+            elif is_retry:
                 batch_rows = []
             else:
                 batch_rows = batches[plan_idx]
@@ -434,7 +510,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             b_out.mkdir(parents=True, exist_ok=True)
             b_level = _level(deferred_queue) if is_retry else _level(batch_rows)
             log_line("rule_gen_loop", f"=== Batch {b_tag} level {b_level} "
-                     f"({len(batch_rows)} new + {len(deferred_queue)} retried{', level retry' if is_retry else ''}) "
+                     f"({len(batch_rows)} {'re-checked' if is_recheck else 'new'} + {len(deferred_queue)} retried"
+                     f"{', level retry' if is_retry else ''}) "
                      f"using ruleset r_{current_ruleset_idx:03d} ===")
 
             # Merge any deferred items from previous batch ahead of batch_rows (keeping topo order).
@@ -456,11 +533,13 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 batch_src_dir = batch_stage_dir
 
             on_demand_before = old_on_demand[0]
+            mem_before = _pool_memory_stats(old_pool, new_pool)
             tracker = ProgressTracker(f"step1_2:{b_tag}", total=len(work_items), interval_s=15.0, heartbeat_s=30.0)
             tracker.start(detail=f"ruleset r_{current_ruleset_idx:03d}, {getattr(args, 'jobs', 1)} parallel jobs")
 
             batch_logs = []
             llm_records = []      # full fixer / rule-gen exchanges -> b_<n>/llm_logs.jsonl.gz
+            broken_records = []   # --no-llm: files the rules did not fix -> OUT/broken.jsonl
             repairs_for_rulegen = []
             unresolved_for_rulegen = []
             next_deferred = []
@@ -481,6 +560,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 "deferred": 0,
                 "blocked": 0,
                 "failed": 0,
+                "needs_fix": 0,         # --no-llm: still broken after the rules (recorded in broken.jsonl)
                 "llm_errors": 0,
                 "olean_emit_failed": 0,
                 "timeouts": 0,          # checks killed after --timeout (either version)
@@ -488,6 +568,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 "memory_limits": 0,     # hit the per-worker memory cap (--worker-memory-mb)
                 "level": b_level,
                 "level_retry": is_retry,
+                "recheck": is_recheck,
+                "recheck_skipped": 0,   # re-checked needs_fix files the new rules leave unchanged (no compile)
                 "broken_new": 0,
                 "lean_calls": 0,
                 "kernel_wall_s": 0.0,
@@ -509,6 +591,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 nonlocal needed_llm
                 mod, rel = row["module"], row["path"]
                 olean_rel = rel[:-len(".lean")] + ".olean"
+                with state_lock:
+                    prev_new_status = new_status.get(mod)
                 tracker.begin_item(mod)
                 t_mod = time.monotonic()
                 src_file = batch_src_dir / rel
@@ -578,6 +662,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 def _old_check() -> bool:
                     """Check the original under from_v (dependencies' from_v .oleans built on demand).
                     True if it compiles; otherwise the file is finalized here."""
+                    if old_status.get(mod) == "ok":
+                        return True              # checked in an earlier batch (re-check / level retry)
                     bad_old_dep = next((d for d in row.get("deps", ()) if not _ensure_old(d)), None)
                     if bad_old_dep:
                         with state_lock:
@@ -643,7 +729,23 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 # Step 2a: Probe unchanged or apply ruleset r_{i-1}.
                 emit_new = not getattr(args, "skip_new_leaf_oleans", False) or row.get("in_degree", 1) > 0
                 new_olean = build_new / olean_rel if emit_new else None
-                d_unch = _check(new_pool, mod, orig_text, new_olean)
+                d_unch = None
+                if is_recheck and prev_new_status == "needs_fix" and recheck_index is not None:
+                    br = recheck_index.get(mod)
+                    if br and br.get("tried"):
+                        # Known broken unchanged; recompile only if the current rules change the text.
+                        errs0 = br.get("errors_original") or br.get("errors") or []
+                        again, _, _ = rule_engine.apply_ruleset(orig_text, current_ruleset, errs0)
+                        if _sha1(again) == br["tried"]:
+                            rec["recheck"] = "rules_unchanged"
+                            with state_lock:
+                                b_stats["recheck_skipped"] += 1
+                            _finalize("needs_fix")
+                            return
+                        d_unch = {"ok": False, "errors": errs0, "kernel_wall_s": 0.0, "lean_calls": 0,
+                                  "cache_hit": False, "heartbeats": 0}
+                if d_unch is None:
+                    d_unch = _check(new_pool, mod, orig_text, new_olean)
                 rec["lean_calls"] += d_unch["lean_calls"]
                 rec["kernel_wall_s"] += d_unch["kernel_wall_s"]
                 rec["heartbeats"] += d_unch["heartbeats"]
@@ -701,6 +803,25 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         return
                     cur_text, cur_errs = rewritten, d_rules["errors"]
 
+                if not use_llm:
+                    # Final for this pass: dependents are blocked. A later pass with a better ruleset
+                    # (--adopt-ruleset) picks them up again.
+                    rec["final_errors"] = [str(e) for e in cur_errs[:5]]
+                    with state_lock:
+                        new_status[mod] = "needs_fix"
+                        b_stats["needs_fix"] += 1
+                        broken_records.append({
+                            "tried": _sha1(cur_text),      # the re-check skips it until the rules change this
+                            "module": mod, "path": rel, "depth": row.get("depth", 0),
+                            "deps": list(row.get("deps", ())), "batch": b_tag,
+                            "ruleset": f"r_{current_ruleset_idx:03d}",
+                            "errors": [str(e) for e in cur_errs[:20]],              # after the rules
+                            "errors_original": [str(e) for e in d_unch["errors"][:20]],
+                            "old_status": old_status.get(mod),
+                        })
+                    _finalize("needs_fix")
+                    return
+
                 # Step 2b: File is broken under r_{i-1} -> run Fixer LLM with bounded attempts.
                 with state_lock:
                     needed_llm = True
@@ -757,13 +878,20 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     if any(fa[w] > fb[w] for w in fb):
                         note = "the edits introduced a forbidden construct (sorry/admit/axiom/native_decide)"
                         lrec["outcome"] = "rejected_forbidden"
+                        lrec["problem"] = note
                         continue
                     ha = headers(cand)
                     altered = [n for n in hb_orig if ha.get(n) not in (hb_orig[n], hb_ruled.get(n))]
                     if altered:
-                        note = ("the edits changed declaration statements, which must be preserved: "
-                                + ", ".join(altered[:5]))
+                        removed = [n for n in altered if n not in ha]
+                        changed = [n for n in altered if n in ha]
+                        note = "declaration statements must stay exactly as they are (only proofs may change); "
+                        note += "; ".join(part for part in (
+                            ("these were changed: " + ", ".join(changed[:5])) if changed else "",
+                            ("these were removed or renamed: " + ", ".join(removed[:5])) if removed else "",
+                        ) if part)
                         lrec["outcome"] = "rejected_header"
+                        lrec["problem"] = note[:1000]
                         continue
                     note = ""
                     d_cand = _check(new_pool, mod, cand, new_olean)
@@ -830,6 +958,9 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     shutil.rmtree(batch_stage_dir, ignore_errors=True)
 
             b_stats["old_on_demand"] = old_on_demand[0] - on_demand_before
+            mem_after = _pool_memory_stats(old_pool, new_pool)
+            for k in mem_after:   # worker restarts near the memory cap / files re-run on a fresh worker
+                b_stats[k] = mem_after[k] - mem_before.get(k, 0)
             batch_logs.sort(key=lambda r: (r.get("topo_rank", 0), r["module"]))
 
             # Step 3: Build ruleset r_i using rule_gen LLM ONLY if r_{i-1} failed on >=1 file in b_i.
@@ -849,7 +980,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             min_pending = max(1, getattr(args, "min_rulegen_unresolved", 1) or 1)
             level_closing = not (plan_idx < len(batches) and _level(batches[plan_idx]) == b_level)
             # Deferred files only get a level retry under a newer ruleset: don't make them wait for the threshold.
-            run_step3 = n_pending >= min_pending or (n_pending > 0 and level_closing and bool(next_deferred))
+            run_step3 = use_llm and n_pending >= min_pending or (n_pending > 0 and level_closing and bool(next_deferred))
             step3_info["pending_files"] = n_pending
             if n_pending and not run_step3:
                 log_line("rule_gen_loop", f"[{b_tag}] Step 3 waits: {n_pending} file(s) the rules did not fix so far, "
@@ -1000,6 +1131,10 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             with (b_out / "step2_logs.jsonl").open("w", encoding="utf-8") as lfh:
                 for r in batch_logs:
                     lfh.write(json.dumps(r, ensure_ascii=False) + "\n")
+            if broken_records:
+                with (out_dir / "broken.jsonl").open("a", encoding="utf-8") as bfh:
+                    for r in broken_records:
+                        bfh.write(json.dumps(r, ensure_ascii=False) + "\n")
             with gzip.open(b_out / "llm_logs.jsonl.gz", "wt", encoding="utf-8") as lfh:
                 for r in llm_records:
                     lfh.write(json.dumps(r, ensure_ascii=False) + "\n")
@@ -1012,8 +1147,10 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             log_line("rule_gen_loop", f"[{b_tag}] results: {s['total']} files | {args.from_v} ok {s['old_ok']}, "
                      f"failed {s['old_failed']}, not needed {s['old_skipped']} | no change needed {s['unchanged_ok']} | broke under {args.to_v} "
                      f"{s['broken_new']}: fixed by rules {s['fixed_by_rules']}, by LLM {s['fixed_by_llm']}, "
-                     f"deferred {s['deferred']}, blocked {s['blocked']}, failed {s['failed']} | timeouts {s['timeouts']}, "
-                     f"memory cap {s['memory_limits']}, worker crashes {s['worker_failures']} | hit rate "
+                     f"deferred {s['deferred']}, blocked {s['blocked']}, failed {s['failed']}"
+                     + (f", needs fix {s['needs_fix']}" if not use_llm else "") + f" | timeouts {s['timeouts']}, "
+                     f"memory cap {s['memory_limits']} (worker restarts {s.get('worker_recycles', 0)}, "
+                     f"retried {s.get('memory_retries', 0)}), worker crashes {s['worker_failures']} | hit rate "
                      + (f"{s['hit_rate']:.1%}" if s["hit_rate"] is not None else "n/a"))
 
             # Package <50MB topo-level release tarballs (ruleset + logs + migrated sources + .oleans).
@@ -1089,8 +1226,8 @@ def update_graph_status(out_dir: Path, batch_logs: list[dict], by_mod: dict, old
 
     Per line: module, path, depth, topo_rank, deps, mathlib_imports (from graph.jsonl), and
       status       last detailed outcome (unchanged_ok, fixed_by_rules, fixed_by_llm, deferred, source_error, ...)
-      new_status   final state under the target version: ok / error / blocked / olean_emit_failed,
-                   null while the file is still deferred
+      new_status   final state under the target version: ok / error / blocked / olean_emit_failed /
+                   needs_fix (--no-llm: waiting for better rules), null while the file is still deferred
       old_status   state under the source version: ok / error / null (not needed: --old-check lazy)
       changed      the published file differs from the original (fixed by rules or by the LLM)
       fixed_by     "rules" / "llm" / null
@@ -1137,6 +1274,7 @@ _OUTCOME_LABELS = {
     "source_worker_failure": "Lean worker crashed (original)",
     "source_blocked": "blocked by a dependency",
     "timeout": "timed out",
+    "needs_fix": "needs fix (to the rule lab)",
     "memory_limit": "hit the memory cap",
     "source_memory_limit": "original hit the memory cap",
     "worker_failure": "Lean worker crashed",
@@ -1160,6 +1298,69 @@ def _infra_failure(d: dict) -> str | None:
     if errs and str(errs[0]).startswith(("worker crashed", "worker exited unexpectedly", "worker protocol desync")):
         return "worker_failure"
     return None
+
+
+RECHECK_STATUSES = ("needs_fix", "blocked")
+
+
+def _sha1(text: str) -> str:
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+
+class BrokenIndex:
+    """Latest OUT/broken.jsonl record per module, read on demand (only file offsets kept in memory)."""
+
+    def __init__(self, path: Path):
+        self.path, self.offsets = path, {}
+        if path.is_file():
+            pos = 0
+            with path.open("rb") as fh:
+                for line in fh:
+                    try:
+                        self.offsets[json.loads(line)["module"]] = pos
+                    except (ValueError, KeyError):
+                        pass
+                    pos += len(line)
+
+    def get(self, mod: str) -> dict | None:
+        off = self.offsets.get(mod)
+        if off is None:
+            return None
+        with self.path.open("rb") as fh:
+            fh.seek(off)
+            return json.loads(fh.readline())
+
+
+def _watched_ruleset(watch_dir, seen_version, rulesets_dir: Path, next_idx: int) -> str | None:
+    """If `watch_dir` (published by scripts/rule_lab.py) holds a ruleset newer than `seen_version`,
+    copy it to rulesets_dir/r_<next_idx> and return its version; else None."""
+    if not watch_dir:
+        return None
+    try:
+        version = (Path(watch_dir) / "VERSION").read_text(encoding="utf-8").strip()
+    except OSError:
+        return None
+    if not version or version == seen_version:
+        return None
+    dst = rulesets_dir / f"r_{next_idx:03d}"
+    try:
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(Path(watch_dir), dst, ignore=shutil.ignore_patterns("__pycache__", "VERSION"))
+        if (Path(watch_dir) / "VERSION").read_text(encoding="utf-8").strip() != version:
+            raise OSError("ruleset replaced while copying")
+    except OSError as exc:            # the lab is publishing right now: try again at the next batch
+        shutil.rmtree(dst, ignore_errors=True)
+        log_line("rule_gen_loop", f"could not pick up {watch_dir} yet ({exc})")
+        return None
+    return version
+
+
+def _pool_memory_stats(*pools) -> dict:
+    out: dict = defaultdict(int)
+    for p in pools:
+        for k, v in (p.memory_stats() if hasattr(p, "memory_stats") else {}).items():
+            out[k] += v
+    return dict(out)
 
 
 def _check_memory_cap(old_pool, new_pool, rows: list[dict], memory_mb: int) -> None:
@@ -1233,6 +1434,19 @@ def main():
                          "recorded as 'memory_limit' (never sent to the LLM) instead of the job running out of memory")
     ap.add_argument("--worker-threads", type=int, default=0,
                     help="Threads per Lean worker (`lean -j`; 0 = Lean's default, all cores)")
+    ap.add_argument("--llm", action=argparse.BooleanOptionalAction, default=True,
+                    help="--no-llm: publish what compiles unchanged or after the rules, record every file still "
+                         "broken in OUT/broken.jsonl (for scripts/rule_lab.py); no fixer, no rule synthesis")
+    ap.add_argument("--recheck", action=argparse.BooleanOptionalAction, default=True,
+                    help="With --no-llm: whenever the ruleset changed, re-check needs_fix / blocked files level by "
+                         "level at the next level boundary (and at the end)")
+    ap.add_argument("--recheck-every", type=int, default=10,
+                    help="Re-check at the latest after this many batches once the ruleset changed (default 10)")
+    ap.add_argument("--watch-ruleset", type=Path, default=None,
+                    help="Before each batch, switch to the ruleset in this directory when its VERSION changes "
+                         "(written by scripts/rule_lab.py --watch)")
+    ap.add_argument("--adopt-ruleset", type=Path, default=None,
+                    help="Use this ruleset directory (e.g. LAB/current) for all batches from here on, as the next r_<i>")
     ap.add_argument("--min-rulegen-unresolved", type=int, default=5,
                     help="Run Step 3 (rule synthesis) once at least this many files were not fixed by the current "
                          "ruleset; until then they carry over to later batches (a level that closes with deferred "

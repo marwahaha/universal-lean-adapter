@@ -17,6 +17,7 @@ import json
 import os
 import re
 import shutil
+import threading
 import subprocess
 import sys
 import tempfile
@@ -251,14 +252,34 @@ def regex_rule_is_sane(rule: dict, timeout: float = REGEX_SANITY_TIMEOUT_S) -> b
     return not any(e.get("kind") == "custom_rule_error" for e in edits)
 
 
+_RULES_CACHE: dict = {}
+_RULES_CACHE_LOCK = threading.Lock()
+
+
+def _rules_for(ruleset_dir: Path):
+    """Loaded JSONL rules of a ruleset dir, cached until a file in it changes (name, size, mtime)."""
+    d = Path(ruleset_dir)
+    sig = tuple(sorted((p.name, st.st_size, st.st_mtime_ns)
+                       for p in d.iterdir() if p.is_file() for st in [p.stat()]))
+    key = (str(d.resolve()), sig)
+    with _RULES_CACHE_LOCK:
+        rules = _RULES_CACHE.get(key)
+    if rules is None:
+        rules = apply_rules.Rules(str(d), {"removed_alias", "new_deprecation", "type_match"})
+        with _RULES_CACHE_LOCK:
+            if len(_RULES_CACHE) >= 8:
+                _RULES_CACHE.clear()
+            _RULES_CACHE[key] = rules
+    return rules
+
+
 def apply_ruleset(src: str, ruleset_dir: Path, errors: list[str] | None = None) -> tuple[str, list[dict], list[dict]]:
     """Apply standard JSONL rules + custom_rules.jsonl + optional isolated custom fixers.
 
     Failures of LLM-written code are recorded as `custom_rule_error` / `custom_fixers_error` edits
     and leave the text unchanged.
     """
-    rules = apply_rules.Rules(str(ruleset_dir), {"removed_alias", "new_deprecation", "type_match"})
-    text, edits, amb = apply_rules.apply(src, rules)
+    text, edits, amb = apply_rules.apply(src, _rules_for(ruleset_dir))
     errs_joined = "\n".join(str(e) for e in (errors or ()))
 
     text, cr_edits = _apply_custom_rules_guarded(text, load_custom_rules(ruleset_dir), errs_joined)
