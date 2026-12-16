@@ -19,14 +19,25 @@ def insertCache (cache : ImportCache) (key : ImportKey) (env : Environment) : Im
   let next := #[(key, env)] ++ cache.filter (fun entry => entry.1 != key)
   if next.size > maxCacheEntries then next.extract 0 maxCacheEntries else next
 
-unsafe def checkSource (modName text : String) (cache : ImportCache) :
-    IO (Json × ImportCache) := do
+/-- Write `env` as `fname` (an .olean), as `lean -o` does after elaborating; errors are returned. -/
+def writeOlean (env : Environment) (opts : Options) (fname : System.FilePath) : IO (Option String) := do
+  try
+    if let some dir := fname.parent then IO.FS.createDirAll dir
+    writeModule (writeIR := !Compiler.compiler.postponeCompile.get opts) env fname
+    return none
+  catch e =>
+    return some (toString e)
+
+/-- Check `text` as module `modName`; with `olean?`, also write its .olean when it has no errors
+(saves a second, from-scratch `lean -o` run that re-imports everything and re-elaborates the file). -/
+unsafe def checkSource (modName text : String) (cache : ImportCache)
+    (olean? : Option System.FilePath := none) : IO (Json × ImportCache) := do
   let name := modName.toName
   let ctx := Parser.mkInputContext text (modName ++ ".lean")
   let (header, parserState, messages) ← Parser.parseHeader ctx
   let hbStart ← IO.getNumHeartbeats
   let mut cacheHit := false
-  let (messages, cache) ← if messages.hasErrors then pure (messages, cache) else do
+  let (messages, cache, final?) ← if messages.hasErrors then pure (messages, cache, none) else do
     let key : ImportKey := (HeaderSyntax.isModule header, HeaderSyntax.imports header)
     let (env, messages, cache) ← match findCached? cache key with
       | some (env, nextCache) =>
@@ -40,12 +51,13 @@ unsafe def checkSource (modName text : String) (cache : ImportCache) :
         let (env, messages) ← processHeader header {} messages ctx (mainModule := name)
         let nextCache := if messages.hasErrors then cache else insertCache cache key env
         pure (env, messages, nextCache)
-    if messages.hasErrors then pure (messages, cache) else do
+    if messages.hasErrors then pure (messages, cache, none) else do
       -- `IO.processCommands` (what `lean` itself uses) collects the messages of every command
       -- snapshot, including errors from declarations elaborated in background tasks. The bare
       -- `Frontend.processCommands` loop does not, and reported every file as error-free.
       let st ← IO.processCommands ctx parserState (Command.mkState env messages {})
-      pure (messages ++ st.commandState.messages, cache)
+      let cmdState := st.commandState
+      pure (messages ++ cmdState.messages, cache, some (cmdState.env, cmdState.scopes[0]!.opts))
   let hbEnd ← IO.getNumHeartbeats
   let heartbeats := hbEnd - hbStart
   let mut errors : Array String := #[]
@@ -53,14 +65,21 @@ unsafe def checkSource (modName text : String) (cache : ImportCache) :
     if msg.severity == .error then
       errors := errors.push s!"{msg.pos.line}:{msg.pos.column}: {← msg.data.toString}"
   let status : String := if errors.isEmpty then "ok" else "error"
-  let result := Json.mkObj [
+  let mut fields : List (String × Json) := [
     ("module", toJson modName),
     ("status", toJson status),
     ("errors", toJson errors),
     ("cache_hit", toJson cacheHit),
     ("heartbeats", toJson heartbeats)
   ]
-  return (result, cache)
+  if let some fname := olean? then
+    match final?, errors.isEmpty with
+    | some (env, opts), true =>
+      match ← writeOlean env opts fname with
+      | none => fields := fields ++ [("olean_written", toJson true)]
+      | some err => fields := fields ++ [("olean_written", toJson false), ("olean_error", toJson err)]
+    | _, _ => fields := fields ++ [("olean_written", toJson false)]
+  return (Json.mkObj fields, cache)
 
 def getStrField (j : Json) (k : String) : Option String :=
   match j.getObjValAs? String k with
@@ -104,7 +123,8 @@ unsafe def main (_args : List String) : IO Unit := do
           match getStrField req "file" with
           | some p => IO.FS.readFile p
           | none => pure ""
-      let (resp, nextCache) ← checkSource modName text cache
+      let olean? := (getStrField req "olean").map System.FilePath.mk
+      let (resp, nextCache) ← checkSource modName text cache olean?
       cache := nextCache
       -- echo the request id so the client can match responses to requests
       let resp := match req.getObjVal? "id" with

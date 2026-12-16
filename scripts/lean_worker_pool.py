@@ -134,19 +134,17 @@ class _WorkerSlot:
         self.last_header = None
 
     def check_detailed(self, module: str, text: str, header_key: str, *,
-                       timeout: float = 900, reset_cache: bool = False) -> dict:
+                       timeout: float = 900, reset_cache: bool = False, olean: str | None = None) -> dict:
         with self.lock:
             if self._proc is None or self._proc.poll() is not None:
                 self._spawn()
             t0 = time.monotonic()
             self._next_id += 1
             req_id = self._next_id
-            payload = json.dumps({
-                "id": req_id,
-                "module": module,
-                "text": text,
-                "reset_cache": reset_cache,
-            }, ensure_ascii=False)
+            req = {"id": req_id, "module": module, "text": text, "reset_cache": reset_cache}
+            if olean:
+                req["olean"] = str(olean)   # worker writes the .olean itself when the file checks clean
+            payload = json.dumps(req, ensure_ascii=False)
             try:
                 assert self._proc is not None and self._proc.stdin is not None
                 self._proc.stdin.write(payload + "\n")
@@ -198,6 +196,8 @@ class _WorkerSlot:
                 "lean_calls": 1,
                 "cache_hit": bool(resp.get("cache_hit")),
                 "heartbeats": int(resp.get("heartbeats", 0)),
+                **({"olean_written": bool(resp.get("olean_written")), "olean_error": resp.get("olean_error")}
+                   if olean else {}),
             }
 
     @staticmethod
@@ -261,10 +261,13 @@ class LeanWorkerPool:
         return self.slots[preferred]
 
     def check_detailed(self, module: str, text: str, *, timeout: float = 900,
-                       reset_cache: bool = False) -> dict:
+                       reset_cache: bool = False, olean: str | None = None) -> dict:
+        """Check `text`; with `olean`, a clean file's .olean is written there by the worker
+        (result then has `olean_written`, and `olean_error` if writing failed)."""
         header_key = import_header_key(text)
         slot = self._pick_slot(header_key)
-        return slot.check_detailed(module, text, header_key, timeout=timeout, reset_cache=reset_cache)
+        return slot.check_detailed(module, text, header_key, timeout=timeout, reset_cache=reset_cache,
+                                   olean=olean)
 
     def check(self, module: str, text: str, *, timeout: float = 900,
               reset_cache: bool = False) -> tuple[bool, list[str], float, int, bool]:

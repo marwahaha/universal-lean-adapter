@@ -46,6 +46,25 @@ class PersistentWorkerTest(unittest.TestCase):
             if want == "error":
                 self.assertTrue(r["errors"], mod)
 
+    def test_pool_writes_oleans_that_dependents_import(self):
+        import sys
+        sys.path.insert(0, str(REPO / "scripts"))
+        import lean_worker_pool
+        with tempfile.TemporaryDirectory() as td:
+            ws, build = Path(td), Path(td) / "build"
+            (ws / "lean-toolchain").write_text(TOOLCHAIN + "\n")
+            env = dict(os.environ, LEAN_PATH=str(build))
+            with lean_worker_pool.LeanWorkerPool(ws, 1, lean_bin="lean", env=env) as pool:
+                a = pool.check_detailed("Defs.A", "def a : Nat := 41", olean=str(build / "Defs" / "A.olean"))
+                bad = pool.check_detailed("Defs.Bad", 'def z : Nat := "x"', olean=str(build / "Defs" / "Bad.olean"))
+                b = pool.check_detailed("Sol.B", "import Defs.A\ntheorem b : a + 1 = 42 := by decide")
+            self.assertTrue(a["ok"] and a["olean_written"], a)
+            self.assertTrue((build / "Defs" / "A.olean").is_file())
+            self.assertFalse(bad["ok"] or bad["olean_written"], bad)
+            self.assertFalse((build / "Defs" / "Bad.olean").exists())
+            self.assertTrue(b["ok"], b)                       # imports the worker-written .olean
+            self.assertNotIn("olean_written", b)              # not asked for one
+
 
 if __name__ == "__main__":
     unittest.main()

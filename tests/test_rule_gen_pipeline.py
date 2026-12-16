@@ -23,7 +23,9 @@ class FakePool:
     def __init__(self, version: str):
         self.version = version
 
-    def check_detailed(self, module: str, text: str, *, timeout: float = 900, reset_cache: bool = False) -> dict:
+    def check_detailed(self, module: str, text: str, *, timeout: float = 900, reset_cache: bool = False,
+                       olean: str | None = None) -> dict:
+        # No `olean_written` in the result: the loop falls back to emit_fn, as for any pool that can't write.
         if self.version == "v4.33.1":
             ok = "BROKEN_OLD" not in text
             return {
@@ -352,6 +354,9 @@ def _llm_resp(content):
             "cost_usd": 0.0, "latency_s": 0.0}
 
 
+_NO_LLM = SimpleNamespace(chat=lambda m: _llm_resp("{}"))
+
+
 def _chain_corpus(root: Path) -> tuple[Path, Path]:
     """D1 (broken under v4.34: OldApi) <- S1 (imports D1, passes)."""
     src = root / "fp"
@@ -473,6 +478,85 @@ class RobustnessTests(unittest.TestCase):
                 kinds = [json.loads(l)["kind"] for l in f]
             self.assertIn("fixer", kinds)
             self.assertIn("rule_gen", kinds)
+
+    def test_timeouts_and_worker_crashes_are_not_compile_errors_and_skip_the_llm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+            (src / "Definitions" / "D0.lean").write_text("def d0 := 1\n")
+            (src / "Definitions" / "D2.lean").write_text("def d2 := 2\n")
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+
+            class InfraPool(FakePool):
+                def check_detailed(self, module, text, **kw):
+                    d = super().check_detailed(module, text, **kw)
+                    if self.version == "v4.33.1" and module == "Definitions.D0":
+                        d.update(ok=False, errors=["timeout"])
+                    if self.version == "v4.34.0" and module == "Definitions.D1":
+                        d.update(ok=False, errors=["worker crashed: out of memory"])
+                    return d
+
+            fixer_calls = []
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root, batch_base_size=3, max_batch_size=3),
+                fixer_client=SimpleNamespace(chat=lambda m: fixer_calls.append(m) or _llm_resp("x")),
+                rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp("{}")),
+                old_pool=InfraPool("v4.33.1"), new_pool=InfraPool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            st = _statuses(out_dir)
+            self.assertEqual(st["Definitions.D0"], ["source_timeout"])
+            self.assertEqual(st["Definitions.D1"], ["worker_failure"])
+            self.assertEqual(st["Definitions.D2"], ["unchanged_ok"])
+            self.assertEqual(fixer_calls, [])                    # no LLM repair of a crash
+            b1 = summary["batches"][0]
+            self.assertEqual((b1["timeouts"], b1["worker_failures"], b1["broken_new"]), (1, 1, 0))
+
+    def test_worker_written_oleans_replace_the_second_compile(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+            (src / "Definitions" / "D1.lean").write_text("def d1 := 1\n")   # passes under both
+            fp_step0_graph.build_step0(src, step0_out, ("Definitions", "Theorems", "Solutions"), workers=1)
+            asked = []
+
+            class WritingPool(FakePool):
+                def __init__(self, version, fail_write=False):
+                    super().__init__(version)
+                    self.fail_write = fail_write
+
+                def check_detailed(self, module, text, olean=None, **kw):
+                    d = super().check_detailed(module, text, **kw)
+                    if olean is not None:
+                        asked.append((self.version, module, Path(olean).name))
+                        ok = d["ok"] and not self.fail_write
+                        d.update(olean_written=ok, olean_error=None if ok else "disk full")
+                    return d
+
+            def no_emit(ver, rt, rel):
+                raise AssertionError("emit_fn must not run when the worker writes the .olean")
+
+            out_dir = root / "out"
+            summary = rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out_dir, root), fixer_client=_NO_LLM, rulegen_client=_NO_LLM,
+                old_pool=WritingPool("v4.33.1"), new_pool=WritingPool("v4.34.0"), emit_fn=no_emit)
+            st = _statuses(out_dir)
+            self.assertEqual((st["Definitions.D1"], st["Solutions.S1"]), (["unchanged_ok"], ["unchanged_ok"]))
+            # D1 has a dependent: both versions write its .olean; S1 is a leaf: only the new one.
+            self.assertIn(("v4.33.1", "Definitions.D1", "D1.olean"), asked)
+            self.assertIn(("v4.34.0", "Definitions.D1", "D1.olean"), asked)
+            self.assertNotIn(("v4.33.1", "Solutions.S1", "S1.olean"), asked)
+
+            # A failed write is an olean_emit_failed, and the dependent is blocked.
+            out2 = root / "out2"
+            rule_gen_loop.run_loop(
+                _make_args(step0_out, src, out2, root), fixer_client=_NO_LLM, rulegen_client=_NO_LLM,
+                old_pool=WritingPool("v4.33.1"), new_pool=WritingPool("v4.34.0", fail_write=True),
+                emit_fn=no_emit)
+            st2 = _statuses(out2)
+            self.assertEqual(st2["Definitions.D1"], ["olean_emit_failed"])
+            self.assertEqual(st2["Solutions.S1"], ["blocked"])
 
     def test_deferred_file_retried_in_next_batch_of_same_level(self):
         with tempfile.TemporaryDirectory() as tmp:

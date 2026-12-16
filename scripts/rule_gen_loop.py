@@ -165,7 +165,7 @@ def _rulegen_feedback(ab: dict) -> str:
     return "\n".join(lines)
 
 # Only these graph.jsonl fields are used here; the rest (mathlib_imports, ...) is dropped on load.
-_GRAPH_KEEP = ("module", "path", "kind", "depth", "topo_rank", "in_degree", "deps")
+_GRAPH_KEEP = ("module", "path", "kind", "depth", "topo_rank", "in_degree", "deps", "mathlib_imports")
 
 
 def load_graph_ordered(step0_dir: Path) -> tuple[list[dict], dict[str, dict]]:
@@ -184,8 +184,9 @@ def load_graph_ordered(step0_dir: Path) -> tuple[list[dict], dict[str, dict]]:
             full = json.loads(line)
             r = {k: full[k] for k in _GRAPH_KEEP if k in full}
             r["module"] = intern(r["module"])
-            if "deps" in r:
-                r["deps"] = tuple(intern(d) for d in r["deps"])
+            for k in ("deps", "mathlib_imports"):
+                if k in r:
+                    r[k] = tuple(intern(d) for d in r[k])
             rows.append(r)
             by_mod[r["module"]] = r
     rows.sort(key=lambda r: r["topo_rank"])
@@ -415,6 +416,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 "failed": 0,
                 "llm_errors": 0,
                 "olean_emit_failed": 0,
+                "timeouts": 0,          # checks killed after --timeout (either version)
+                "worker_failures": 0,   # Lean worker crashed / exited (e.g. out of memory)
                 "level": b_level,
                 "level_retry": is_retry,
                 "broken_new": 0,
@@ -428,9 +431,16 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 "cost_usd": 0.0,
             }
 
+            def _check(pool, mod: str, text: str, olean: Path | None) -> dict:
+                # Only pass `olean` when wanted: test fakes accept the plain signature.
+                if olean is None:
+                    return pool.check_detailed(mod, text, timeout=args.timeout)
+                return pool.check_detailed(mod, text, timeout=args.timeout, olean=str(olean))
+
             def _process_one(row: dict):
                 nonlocal needed_llm
                 mod, rel = row["module"], row["path"]
+                olean_rel = rel[:-len(".lean")] + ".olean"
                 tracker.begin_item(mod)
                 t_mod = time.monotonic()
                 src_file = batch_src_dir / rel
@@ -481,18 +491,34 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     return
 
                 # Step 1: Compile with v4.33.1; only emit old .olean if imported downstream (in_degree > 0).
-                d_old = old_pool.check_detailed(mod, orig_text, timeout=args.timeout)
+                need_old_olean = getattr(args, "emit_all_old_oleans", False) or row.get("in_degree", 1) > 0
+                d_old = _check(old_pool, mod, orig_text, build_old / olean_rel if need_old_olean else None)
                 rec["lean_calls"] += d_old["lean_calls"]
                 rec["kernel_wall_s"] += d_old["kernel_wall_s"]
                 rec["heartbeats"] += d_old["heartbeats"]
                 if not d_old["ok"]:
+                    infra = _infra_failure(d_old)
+                    st_old = f"source_{infra}" if infra else "source_error"
                     with state_lock:
                         old_status[mod] = "error"
-                        new_status[mod] = "source_error"
+                        new_status[mod] = st_old
                         b_stats["old_failed"] += 1
+                        if infra:
+                            b_stats[infra + "s"] += 1
                     rec["old_errors"] = d_old["errors"][:5]
-                    _finalize("source_error")
+                    _finalize(st_old)
                     return
+
+                def _olean_ok(d: dict, ver: str, root: Path) -> bool:
+                    """The worker wrote the .olean during its check (no second compile); pools that
+                    cannot (test fakes) fall back to emit_fn."""
+                    if "olean_written" not in d:
+                        return _emit(ver, root)
+                    if not d["olean_written"]:
+                        rec.setdefault("olean_emit_failed", []).append(ver)
+                        if d.get("olean_error"):
+                            rec.setdefault("olean_errors", []).append(f"{ver}: {d['olean_error']}"[:500])
+                    return bool(d["olean_written"])
 
                 def _emit(ver: str, root: Path) -> bool:
                     ok_e, e_s, e_c = emit_fn(ver, root, rel)
@@ -502,9 +528,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         rec.setdefault("olean_emit_failed", []).append(ver)
                     return bool(ok_e)
 
-                old_emit_ok = True
-                if getattr(args, "emit_all_old_oleans", False) or row.get("in_degree", 1) > 0:
-                    old_emit_ok = _emit("old", batch_src_dir)
+                old_emit_ok = _olean_ok(d_old, "old", batch_src_dir) if need_old_olean else True
                 with state_lock:
                     # Without its old .olean, dependents cannot compile under v4.33.1 -> block them.
                     old_status[mod] = "ok" if old_emit_ok else "olean_emit_failed"
@@ -532,18 +556,19 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     return
 
                 # Step 2a: Probe unchanged or apply ruleset r_{i-1}.
-                d_unch = new_pool.check_detailed(mod, orig_text, timeout=args.timeout)
+                emit_new = not getattr(args, "skip_new_leaf_oleans", False) or row.get("in_degree", 1) > 0
+                new_olean = build_new / olean_rel if emit_new else None
+                d_unch = _check(new_pool, mod, orig_text, new_olean)
                 rec["lean_calls"] += d_unch["lean_calls"]
                 rec["kernel_wall_s"] += d_unch["kernel_wall_s"]
                 rec["heartbeats"] += d_unch["heartbeats"]
 
                 dst_mig = mig_src / rel
                 dst_mig.parent.mkdir(parents=True, exist_ok=True)
-                emit_new = not getattr(args, "skip_new_leaf_oleans", False) or row.get("in_degree", 1) > 0
 
-                def _succeed(text: str, status_str: str, hist_kind: str, extra=None):
+                def _succeed(text: str, status_str: str, hist_kind: str, d_ok: dict, extra=None):
                     dst_mig.write_text(text, encoding="utf-8")
-                    emit_ok = _emit("new", mig_src) if emit_new else True
+                    emit_ok = _olean_ok(d_ok, "new", mig_src) if emit_new else True
                     with state_lock:
                         # A missing new .olean would break dependents -> not "ok" (they get deferred/blocked).
                         new_status[mod] = "ok" if emit_ok else "olean_emit_failed"
@@ -557,7 +582,18 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     _finalize(status_str if emit_ok else "olean_emit_failed")
 
                 if d_unch["ok"]:
-                    _succeed(orig_text, "unchanged_ok", "unchanged")
+                    _succeed(orig_text, "unchanged_ok", "unchanged", d_unch)
+                    return
+                infra = _infra_failure(d_unch)
+                if infra:
+                    # Not a breakage the rules or the LLM could fix (there are no Lean errors to show
+                    # them), and not part of the hit rate: record it and move on.
+                    with state_lock:
+                        new_status[mod] = "error"
+                        b_stats["failed"] += 1
+                        b_stats[infra + "s"] += 1
+                    rec["new_errors"] = d_unch["errors"][:5]
+                    _finalize(infra)
                     return
                 with state_lock:
                     b_stats["broken_new"] += 1   # compiles under from_v, breaks unchanged under to_v
@@ -566,12 +602,12 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 rec["rule_edits"] = edits
                 cur_text, cur_errs = orig_text, d_unch["errors"]
                 if edits and rewritten != orig_text:
-                    d_rules = new_pool.check_detailed(mod, rewritten, timeout=args.timeout)
+                    d_rules = _check(new_pool, mod, rewritten, new_olean)
                     rec["lean_calls"] += d_rules["lean_calls"]
                     rec["kernel_wall_s"] += d_rules["kernel_wall_s"]
                     rec["heartbeats"] += d_rules["heartbeats"]
                     if d_rules["ok"]:
-                        _succeed(rewritten, "fixed_by_rules", "rules")
+                        _succeed(rewritten, "fixed_by_rules", "rules", d_rules)
                         return
                     cur_text, cur_errs = rewritten, d_rules["errors"]
 
@@ -629,7 +665,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                                         + ", ".join(altered[:5])]
                         lrec["outcome"] = "rejected_header"
                         continue
-                    d_cand = new_pool.check_detailed(mod, cand, timeout=args.timeout)
+                    d_cand = _check(new_pool, mod, cand, new_olean)
                     rec["lean_calls"] += d_cand["lean_calls"]
                     rec["kernel_wall_s"] += d_cand["kernel_wall_s"]
                     rec["heartbeats"] += d_cand["heartbeats"]
@@ -639,7 +675,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     if d_cand["ok"]:
                         rec["llm_attempt_won"] = attempt
                         fixed_by_llm = True
-                        _succeed(cand, "fixed_by_llm", "llm", extra=lambda: repairs_for_rulegen.append({
+                        _succeed(cand, "fixed_by_llm", "llm", d_cand, extra=lambda: repairs_for_rulegen.append({
                             "module": mod,
                             "before": cur_text,           # text after r_{i-1} (what the LLM saw)
                             "after": cand,
@@ -679,7 +715,9 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             try:
                 with cf.ThreadPoolExecutor(max_workers=n_jobs) as ex:
                     for depth_key in sorted(by_depth):
-                        level_rows = by_depth[depth_key]
+                        # Files with the same imports back to back: a worker reuses the environment it
+                        # loaded for the previous one instead of importing Mathlib (& co.) again.
+                        level_rows = sorted(by_depth[depth_key], key=_import_key)
                         if n_jobs == 1 or len(level_rows) == 1:
                             for row in level_rows:
                                 _process_one(row)
@@ -849,7 +887,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             log_line("rule_gen_loop", f"[{b_tag}] results: {s['total']} files | {args.from_v} ok {s['old_ok']}, "
                      f"failed {s['old_failed']} | no change needed {s['unchanged_ok']} | broke under {args.to_v} "
                      f"{s['broken_new']}: fixed by rules {s['fixed_by_rules']}, by LLM {s['fixed_by_llm']}, "
-                     f"deferred {s['deferred']}, blocked {s['blocked']}, failed {s['failed']} | hit rate "
+                     f"deferred {s['deferred']}, blocked {s['blocked']}, failed {s['failed']} | timeouts {s['timeouts']}, "
+                     f"worker crashes {s['worker_failures']} | hit rate "
                      + (f"{s['hit_rate']:.1%}" if s["hit_rate"] is not None else "n/a"))
 
             # Package <50MB topo-level release tarballs (ruleset + logs + migrated sources + .oleans).
@@ -918,8 +957,28 @@ _OUTCOME_LABELS = {
     "fixed_by_rules": "fixed by rules",
     "fixed_by_llm": "fixed by LLM",
     "source_error": "original fails to compile",
+    "source_timeout": "original timed out",
+    "source_worker_failure": "Lean worker crashed (original)",
     "source_blocked": "blocked by a dependency",
+    "timeout": "timed out",
+    "worker_failure": "Lean worker crashed",
 }
+
+
+def _import_key(row: dict) -> tuple:
+    """Approximates a file's import header (Mathlib imports + corpus deps) for grouping."""
+    return (tuple(sorted(row.get("mathlib_imports", ()))), tuple(sorted(row.get("deps", ()))))
+
+
+def _infra_failure(d: dict) -> str | None:
+    """'timeout' / 'worker_failure' when a check failed for reasons that say nothing about the file's
+    Lean (see lean_worker_pool: the worker was killed after --timeout, crashed, or desynced)."""
+    errs = d.get("errors") or []
+    if errs == ["timeout"]:
+        return "timeout"
+    if errs and str(errs[0]).startswith(("worker crashed", "worker exited unexpectedly", "worker protocol desync")):
+        return "worker_failure"
+    return None
 
 
 def _check_formalpedia_commit(args) -> dict | None:
