@@ -230,11 +230,20 @@ class HFPublisher:
         log_line("hf_push", f"publishing to https://huggingface.co/datasets/{self.repo_id} as "
                  f"{(who or {}).get('name', '?')} ({'private' if self.private else 'public'} if newly created)")
 
-    def start(self):
+    def start(self, *, backfill: bool = False):
+        """Start the upload thread. backfill: also upload finished batches that were never queued (a run
+        resumed with --hf-repo added); only for resumed runs, a fresh run rebuilds b_001.. itself."""
         self.connect()
         self._thread = threading.Thread(target=self._worker, name="hf_push", daemon=True)
         self._thread.start()
         for tag in list(self.state["pending"]):   # left over from an interrupted run
+            self._enqueue(tag)
+        # Finished batches never queued (e.g. a run resumed with --hf-repo added): upload them too.
+        earlier = [t for t in _batch_tags(self.run_dir)
+                   if t not in self.state["pushed"] and t not in self.state["pending"]] if backfill else []
+        if earlier:
+            log_line("hf_push", f"uploading {len(earlier)} earlier batch(es) not on the Hub yet")
+        for tag in earlier:
             self._enqueue(tag)
 
     # -- queueing ------------------------------------------------------------------------------

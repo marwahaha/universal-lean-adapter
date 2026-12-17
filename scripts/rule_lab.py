@@ -48,6 +48,7 @@ import llm_api  # noqa: E402
 import rule_engine  # noqa: E402
 import squashfs_reader  # noqa: E402
 from progress import log_line  # noqa: E402
+from reward import forbidden_counts, headers  # noqa: E402
 
 REPO = HERE.parent
 STATE = "lab_state.json"
@@ -55,8 +56,9 @@ SNIPPET = 6               # lines of code shown on each side of an error
 MAX_EXAMPLES = 6
 
 _POS = re.compile(r"^\s*(\d+):\d+:\s*")
+# Lean 4.34 capitalizes these ("Unknown constant `X`"): match either case.
 _SPECIFIC = re.compile(r"^(unknown (?:identifier|constant|namespace|tactic|attribute|module prefix|module)|"
-                       r"bad import|invalid field)\b")
+                       r"bad import|invalid field)\b", re.I)
 _MISSING_MOD = re.compile(r"object file .*? of module (\S+) does not exist")
 _QUOTED = re.compile(r"`([^`]+)`|'([^']+)'|«([^»]+)»")
 
@@ -81,7 +83,7 @@ def error_key(e: str) -> str:
 
 
 def missing_name(key: str) -> str | None:
-    m = re.match(r"unknown (?:identifier|constant)\s+[`'«]([^`'»]+)", key)
+    m = re.match(r"unknown (?:identifier|constant)\s+[`'«]([^`'»]+)", key, re.I)
     return m.group(1) if m else None
 
 
@@ -206,13 +208,40 @@ def apply_rules_to(f: LabFile, ruleset: Path) -> str:
     return rule_engine.apply_ruleset(f.orig, ruleset, f.errors_orig)[0]
 
 
-def evaluate(files: list[LabFile], ruleset: Path, checker: Checker) -> dict:
+def unsafe_changes(before: str, after: str, *, allow_statement_changes: bool) -> list[str]:
+    """Why `after` is not an acceptable rewrite of `before`: a declaration removed or renamed, a
+    forbidden construct added, or (unless allowed: renames of Mathlib names appear in statements) a
+    statement changed. Compiling is not enough: deleting a failing theorem also 'fixes' a file."""
+    out = []
+    fb, fa = forbidden_counts(before), forbidden_counts(after)
+    added = [w for w in fb if fa[w] > fb[w]]
+    if added:
+        out.append("adds " + "/".join(added))
+    hb, ha = headers(before), headers(after)
+    gone = [n for n in hb if n not in ha]
+    if gone:
+        out.append("removes or renames declaration(s) " + ", ".join(gone[:3]))
+    if not allow_statement_changes:
+        changed = [n for n in hb if n in ha and ha[n] != hb[n]]
+        if changed:
+            out.append("changes the statement of " + ", ".join(changed[:3]))
+    return out
+
+
+def evaluate(files: list[LabFile], ruleset: Path, checker: Checker, *, allow_statement_changes: bool = True) -> dict:
     """Effect of `ruleset` on the bucket relative to the files' current state (compiles changed files only)."""
     texts = {f.module: apply_rules_to(f, ruleset) for f in files}
     changed = [f for f in files if texts[f.module] != f.text]
-    results = checker.check_many([(f.module, texts[f.module]) for f in changed])
     ev = {"changed": len(changed), "fixed": [], "broke": [], "removed": 0, "added": 0,
-          "new_errors": [], "after": {}}
+          "new_errors": [], "after": {}, "unsafe": []}
+    for f in changed:
+        why = unsafe_changes(f.text, texts[f.module], allow_statement_changes=allow_statement_changes)
+        if why:
+            ev["unsafe"].append(f"{f.module}: {'; '.join(why)}")
+    if ev["unsafe"]:                  # not compiled: rejected whatever Lean says
+        ev["accept"] = False
+        return ev
+    results = checker.check_many([(f.module, texts[f.module]) for f in changed])
     for f, (ok, errs) in zip(changed, results):
         ev["after"][f.module] = (texts[f.module], ok, errs)
         if ok and not f.ok:
@@ -250,7 +279,10 @@ SYSTEM = (
     'matched against the compiler errors (error_regex only)", "pattern": "Python regex on the code", '
     '"replacement": "re.sub replacement", "note": "why"}}]: applied outside comments; an error_regex rule '
     "only runs on files whose errors match error_pattern.\n"
-    "Prefer renames and modules. Only use names that exist in {to_v} (candidates are listed when known). "
+    "Rules must keep every declaration of a file and its statement (never delete, rename or comment out a "
+    "theorem/def, never weaken a statement) and must not add sorry/admit/axiom/native_decide; such rules "
+    "are rejected. Prefer renames and modules. Only use names that exist in {to_v} (candidates are listed "
+    "when known). "
     "Keep regexes narrow so they cannot change unrelated code. If no general rule can fix the group, "
     "reply {{}}."
 )
@@ -290,6 +322,10 @@ def build_messages(key: str, group: list[LabFile], names: NameIndex, hints: dict
 def feedback(ev: dict | None, problem: str = "") -> str:
     if problem:
         return f"Those rules were not used: {problem}. Propose different rules, or reply {{}}."
+    if ev.get("unsafe"):
+        return ("Those rules were NOT kept: a rule must keep every declaration and its statement (only Mathlib "
+                "renames may touch statements) and must not add sorry/admit/axiom/native_decide. They did:\n"
+                + "\n".join(ev["unsafe"][:5]) + "\nPropose different rules, or reply {}.")
     msg = (f"Those rules changed {ev['changed']} file(s): fixed {len(ev['fixed'])}, broke {len(ev['broke'])} that "
            f"compiled, removed {ev['removed']} error(s) and caused {ev['added']} new one(s). They were NOT kept "
            "(a rule must break nothing and fix files or remove more errors than it causes).")
@@ -451,15 +487,18 @@ class Lab:
                         msgs = msgs + [{"role": "assistant", "content": content},
                                        {"role": "user", "content": feedback(None, problem)}]
                         continue
-                    ev = evaluate(files, cand, self.checker)
+                    renames_only = not any(proposal.get(k) for k in ("custom_rules", "arg_rules", "custom_fixers_py"))
+                    ev = evaluate(files, cand, self.checker, allow_statement_changes=renames_only)
                     row.update(changed=ev["changed"], fixed=len(ev["fixed"]), broke=len(ev["broke"]),
                                errors_removed=ev["removed"], errors_added=ev["added"],
-                               decision="kept" if ev["accept"] else "rejected", proposal=proposal)
-                    self._log("attempts.jsonl", row)
+                               decision="kept" if ev["accept"] else ("unsafe" if ev["unsafe"] else "rejected"),
+                               proposal=proposal, **({"unsafe": ev["unsafe"][:5]} if ev["unsafe"] else {}))
                     if ev["accept"]:
                         adopt(files, ev)
                         new = self._publish(cand)
                         row["ruleset"] = new.name
+                    self._log("attempts.jsonl", row)
+                    if ev["accept"]:
                         log_line("rule_lab", f"[{b_name}] kept rules for `{key[:70]}`: fixed {len(ev['fixed'])}, "
                                              f"errors -{ev['removed']}/+{ev['added']} -> {new.name}")
                         progress = True

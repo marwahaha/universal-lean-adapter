@@ -66,6 +66,27 @@ class RuleLabTest(unittest.TestCase):
         self.assertEqual(rule_lab.error_key("3:4: type mismatch `h`\n  more"), "type mismatch _")
         self.assertEqual(rule_lab.missing_name("unknown identifier `Foo.bar`"), "Foo.bar")
         self.assertEqual(rule_lab.error_line("12:0: x"), 12)
+        # Lean 4.34 capitalizes: still grouped by the missing name.
+        self.assertEqual(rule_lab.error_key("1:2: Unknown constant `A.b`"), "Unknown constant `A.b`")
+        self.assertEqual(rule_lab.missing_name("Unknown identifier `A.b`"), "A.b")
+
+    def test_rules_that_delete_declarations_or_add_sorry_are_rejected_without_compiling(self):
+        with tempfile.TemporaryDirectory() as td:
+            run, args = _lab_setup(Path(td))
+            llm = ScriptedLLM([
+                '{"custom_rules": [{"id": "drop_b", "kind": "regex", "pattern": "def b := OldApi \\\\+ 1\\\\n", '
+                '"replacement": ""}]}',                                                     # deletes b
+                '{"custom_rules": [{"id": "sorry", "kind": "regex", "pattern": "OldApi", "replacement": "sorry"}]}',
+                '{"renames": [{"old": "OldApi", "new": "NewApi"}]}',
+            ])
+            pool = LabPool()
+            rule_lab.Lab(args, pool=pool, client=llm).run()
+            rows = [json.loads(l) for l in (run / "lab" / "attempts.jsonl").read_text().splitlines()]
+            self.assertEqual([r["decision"] for r in rows[:3]], ["unsafe", "unsafe", "kept"])
+            self.assertIn("removes or renames declaration(s) b", rows[0]["unsafe"][0])
+            self.assertIn("adds sorry", rows[1]["unsafe"][0])
+            self.assertIn("keep every declaration", llm.prompts[1][-1]["content"])
+            self.assertEqual(pool.calls.count("D.B"), 1)          # only the kept rename was compiled
 
     def test_bucket_gets_verified_rules_and_bad_proposals_are_rejected(self):
         with tempfile.TemporaryDirectory() as td:
@@ -218,6 +239,32 @@ class StreamerTest(unittest.TestCase):
             self.assertEqual(summary["final_status_counts"], {"ok": 4, "needs_fix": 1})
             st_file = json.loads((out / "loop_state.json").read_text())
             self.assertEqual((st_file["recheck_pending"], st_file["recheck_queue"]), ({}, []))
+
+    def test_streamer_ignores_rule_output_that_adds_sorry(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            (src / "Definitions" / "D1.lean").write_text("def d1 := OldApi\n")
+            step0 = root / "step0"
+            fp_step0_graph.build_step0(src, step0, ("Definitions", "Theorems", "Solutions"), workers=1)
+            bad = root / "bad_rules"
+            rule_engine.init_ruleset(bad)
+            (bad / "custom_rules.jsonl").write_text(json.dumps(
+                {"id": "cheat", "kind": "regex", "pattern": "OldApi", "replacement": "sorry"}) + "\n")
+            out = root / "out"
+            rule_gen_loop.run_loop(
+                _make_args(step0, src, out, root, llm=False, adopt_ruleset=bad), fixer_client=None,
+                rulegen_client=None, old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            # FakePool would accept the sorry; the end-of-run re-check sees the same rule output and skips it.
+            self.assertEqual(_statuses(out)["Definitions.D1"], ["needs_fix", "needs_fix"])
+            rec = json.loads((out / "batches" / "b_001" / "step2_logs.jsonl").read_text().splitlines()[0])
+            self.assertEqual(rec["rules_rejected"], "added a forbidden construct")
+            again = json.loads((out / "batches" / "b_002" / "step2_logs.jsonl").read_text().splitlines()[0])
+            self.assertEqual(again["recheck"], "rules_unchanged")
 
     def test_no_recheck_keeps_needs_fix_final(self):
         with tempfile.TemporaryDirectory() as td:

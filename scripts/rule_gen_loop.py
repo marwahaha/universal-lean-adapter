@@ -204,7 +204,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             args.hf_repo, out_dir, private=getattr(args, "hf_private", False),
             from_v=args.from_v, to_v=args.to_v, api=hf_api,
         )
-        publisher.start()
+        publisher.start(backfill=bool(getattr(args, "resume", False)))
     src_arg: Path = args.src.resolve()
     use_sqsh = sqsh_archive is not None or squashfs_reader.is_squashfs_path(src_arg)
     own_sqsh = False
@@ -791,6 +791,12 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     b_stats["broken_new"] += 1   # compiles under from_v, breaks unchanged under to_v
 
                 rewritten, edits, _ = rule_engine.apply_ruleset(orig_text, current_ruleset, d_unch["errors"])
+                rules_out = rewritten          # what the rules produce (the re-check compares against this)
+                fb0, fa0 = forbidden_counts(orig_text), forbidden_counts(rewritten)
+                if any(fa0[w] > fb0[w] for w in fb0):
+                    # a rule must never "fix" a file with sorry & co.: ignore its output for this file
+                    rec["rules_rejected"] = "added a forbidden construct"
+                    rewritten, edits = orig_text, []
                 rec["rule_edits"] = edits
                 cur_text, cur_errs = orig_text, d_unch["errors"]
                 if edits and rewritten != orig_text:
@@ -811,7 +817,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         new_status[mod] = "needs_fix"
                         b_stats["needs_fix"] += 1
                         broken_records.append({
-                            "tried": _sha1(cur_text),      # the re-check skips it until the rules change this
+                            "tried": _sha1(rules_out),     # the re-check skips it until the rules' output changes
                             "module": mod, "path": rel, "depth": row.get("depth", 0),
                             "deps": list(row.get("deps", ())), "batch": b_tag,
                             "ruleset": f"r_{current_ruleset_idx:03d}",

@@ -70,6 +70,24 @@ def _run(root: Path, api: FakeApi, out_name="out", **kw):
 
 @patch.dict(sys.modules, {"huggingface_hub": _FAKE_HUB})
 class HFPushTests(unittest.TestCase):
+    def test_resuming_with_hf_repo_added_uploads_the_earlier_batches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src, step0_out = _chain_corpus(root)
+            out_dir = root / "out"
+            common = dict(fixer_client=SimpleNamespace(chat=lambda m: _llm_resp("```lean\ndef d1 := OldApi\n```")),
+                          rulegen_client=SimpleNamespace(chat=lambda m: _llm_resp("{}")),
+                          old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                          emit_fn=lambda ver, rt, rel: (True, 0.0, 1))
+            first = rule_gen_loop.run_loop(_make_args(step0_out, src, out_dir, root), **common)
+            self.assertIsNone(first["hf_push"])
+            api = FakeApi()
+            again = rule_gen_loop.run_loop(_make_args(step0_out, src, out_dir, root, resume=True,
+                                                      hf_repo="me/lean-upgrade"), hf_api=api, **common)
+            n = first["batches_completed"]
+            self.assertEqual(len(api.commits), n)
+            self.assertEqual(again["hf_push"]["pushed"], n)
+
     def test_one_commit_per_batch_with_logs_ruleset_once_and_readme(self):
         with tempfile.TemporaryDirectory() as tmp:
             api = FakeApi()
