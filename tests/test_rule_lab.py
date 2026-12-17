@@ -526,6 +526,31 @@ class StreamerTest(unittest.TestCase):
             run(resume=True)
             self.assertEqual(_statuses(out)["Definitions.P"][-1], "needs_fix")
 
+    def test_resume_with_other_batch_sizes_replans_only_the_remaining_files(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            for i in range(6):
+                (src / "Definitions" / f"D{i}.lean").write_text(f"theorem d{i} : True := trivial\n")
+            (src / "Solutions" / "S.lean").write_text("import Definitions.D0\ntheorem s : True := trivial\n")
+            step0 = root / "step0"
+            fp_step0_graph.build_step0(src, step0, ("Definitions", "Theorems", "Solutions"), workers=1)
+            out = root / "out"
+            run = lambda **kw: rule_gen_loop.run_loop(  # noqa: E731
+                _make_args(step0, src, out, root, llm=False, **kw), fixer_client=None, rulegen_client=None,
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"), emit_fn=lambda v, rt, rel: (True, 0.0, 1))
+            run(batch_base_size=1, max_batch_size=1, max_batches=2)          # stopped after 2 of 7 files
+            self.assertEqual(sum(len(v) for v in _statuses(out).values()), 2)
+            summary = run(batch_base_size=3, max_batch_size=3, resume=True)
+            st = _statuses(out)
+            self.assertEqual(len(st), 7)
+            self.assertTrue(all(v == ["unchanged_ok"] for v in st.values()), st)   # each file exactly once
+            self.assertEqual(summary["batches_completed"], 2 + 3)               # 4 level-0 files -> 3+1, then S
+            run(batch_base_size=3, max_batch_size=3, resume=True)              # same sizes again: nothing left
+            self.assertTrue(all(v == ["unchanged_ok"] for v in _statuses(out).values()))
+
     def test_no_recheck_keeps_needs_fix_final(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

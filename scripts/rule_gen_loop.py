@@ -308,17 +308,28 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     completed = 0          # batches executed (regular + level retries) -> b_<n> numbering
     plan_idx = 0           # next regular batch in `batches`
     current_ruleset_idx = 0
+    replanned = False      # `batches` holds only the files left at a resume with other batch sizes
 
     if getattr(args, "resume", False) and state_path.is_file():
         st = json.loads(state_path.read_text(encoding="utf-8"))
-        if st.get("batch_params") != batch_params:
-            raise ValueError(f"--resume: batch parameters changed ({st.get('batch_params')} != {batch_params})")
+        replan = st.get("replanned") or st.get("batch_params") != batch_params
         was = st.get("formalpedia_commit")
         if was and formalpedia and was != formalpedia["commit"]:
             raise ValueError(f"--resume: the run used Formalpedia {was[:12]}, this snapshot is "
                              f"{formalpedia['commit'][:12]}; start a new --out instead")
         completed = int(st["completed_batches"])
         plan_idx = int(st.get("plan_idx", completed))
+        if replan:
+            # Other batch sizes than the saved plan (or a plan re-made at an earlier resume): plan the
+            # files not processed yet afresh, in the same order. State is saved after whole batches only,
+            # so every file of a finished batch has a status.
+            done = set(st["new_status"]) | {r["module"] for r in st.get("deferred_queue") or []}
+            remaining = [r for r in rows if r["module"] not in done]
+            batches = make_doubling_batches(remaining, args.batch_base_size,
+                                            max_batch_size=args.max_batch_size, max_batches=args.max_batches)
+            plan_idx, replanned = 0, True
+            log_line("rule_gen_loop", f"--resume with batch sizes {args.batch_base_size}/{args.max_batch_size}: "
+                     f"{len(remaining):,} unprocessed file(s) re-planned into {len(batches):,} batch(es)")
         current_ruleset_idx = int(st["current_ruleset_idx"])
         old_status, new_status = st["old_status"], st["new_status"]
         defer_counts, deferred_queue = st["defer_counts"], st["deferred_queue"]
@@ -466,6 +477,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             "batch_params": batch_params,
             "completed_batches": n_done,
             "plan_idx": plan_idx,
+            "replanned": replanned,
             "current_ruleset_idx": current_ruleset_idx,
             "old_status": old_status,
             "new_status": new_status,
