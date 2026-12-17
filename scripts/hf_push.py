@@ -20,6 +20,7 @@ environment. The token is never read from or written to this repository. Push st
 pending batches) is kept in RUN_DIR/hf_state.json, so a run that resumes also retries pending pushes.
 """
 import argparse
+import gzip
 import json
 import queue
 import sys
@@ -59,6 +60,47 @@ def _pct(num: int, den: int) -> str:
     return f"{100 * num / den:.1f}% ({num:,}/{den:,})" if den else "n/a (no broken files)"
 
 
+def _final_counts(run_dir: Path) -> dict | None:
+    """Latest state of every processed file (graph_status.jsonl.gz), or None without that file."""
+    p = run_dir / "graph_status.jsonl.gz"
+    if not p.is_file():
+        return None
+    c = {k: 0 for k in ("files", "ok", "unchanged_ok", "fixed_by_rules", "fixed_by_llm", "needs_fix",
+                        "blocked", "source", "other")}
+    with gzip.open(p, "rt", encoding="utf-8") as fh:
+        for line in fh:
+            r = json.loads(line)
+            c["files"] += 1
+            st, ns = r.get("status") or "", r.get("new_status")
+            if ns == "ok":
+                c["ok"] += 1
+                if st in ("unchanged_ok", "fixed_by_rules", "fixed_by_llm"):
+                    c[st] += 1
+            elif ns == "needs_fix":
+                c["needs_fix"] += 1
+            elif ns == "blocked":
+                c["blocked"] += 1
+            elif st.startswith("source_"):
+                c["source"] += 1
+            else:
+                c["other"] += 1
+    return c
+
+
+def _lab_line(run_dir: Path) -> list[str]:
+    """Status line for the rule lab (streaming runs), from OUT/lab/buckets.jsonl."""
+    p = run_dir / "lab" / "buckets.jsonl"
+    if not p.is_file():
+        return []
+    rows = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    if not rows:
+        return []
+    return [f"- Rule lab: {len(rows)} bucket(s) of broken files, {sum(r.get('files', 0) for r in rows):,} files; "
+            f"{sum(r.get('kept', 0) for r in rows)} rule set(s) kept (latest `{rows[-1].get('ruleset', '')}`), "
+            f"fixing {sum(r.get('compiled_after', 0) - r.get('compiled_before', 0) for r in rows):,} of those files "
+            f"in the lab; ${sum(float(r.get('cost_usd') or 0) for r in rows):,.2f}"]
+
+
 def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
     """Dataset card built from the local batch summaries (so it is always complete and in order)."""
     sums = _load_summaries(run_dir)
@@ -73,7 +115,11 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         f"# Formalpedia Lean upgrade: {from_v} → {to_v}",
         "",
         "Batch-by-batch output of the rule-gen pipeline (`universal-lean-adapter`): Formalpedia files "
-        f"migrated from Lean {from_v} to {to_v} by induced rewrite rules plus LLM repair. Source corpus: "
+        f"migrated from Lean {from_v} to {to_v}. A file that compiles unchanged is published as is; one that "
+        "breaks is rewritten by deterministic rules (renames mined from Mathlib, plus rules written by an LLM "
+        "and kept only if they verifiably fix files without changing any statement) and, in some runs, "
+        "repaired per file by an LLM. Every published file compiles under "
+        f"{to_v}. Source corpus: "
         "[Formalpedia](https://github.com/prove2me/formalpedia) (Apache-2.0); each file keeps its original "
         "provenance header.",
         "",
@@ -92,7 +138,17 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
     last_rs = last.get("ruleset_used", "r_000")
     same_rs = [b for b in sums if b.get("ruleset_used") == last_rs]
     tot = lambda key, bs=sums: sum(int(b.get(key) or 0) for b in bs)  # noqa: E731
-    ok = tot("unchanged_ok") + tot("fixed_by_rules") + tot("fixed_by_llm")
+    final = _final_counts(run_dir)
+    if final:
+        # From graph_status.jsonl.gz: each file once, in its latest state (a re-check may have fixed it).
+        files_line = (f"- Files processed: {final['files']:,}. Migrated OK: {final['ok']:,} (unchanged "
+                      f"{final['unchanged_ok']:,}, by rules {final['fixed_by_rules']:,}, by LLM {final['fixed_by_llm']:,}); "
+                      f"needs fix {final['needs_fix']:,}; blocked {final['blocked']:,}; "
+                      f"original fails under {from_v} {final['source']:,}; other failures {final['other']:,}")
+    else:
+        ok = tot("unchanged_ok") + tot("fixed_by_rules") + tot("fixed_by_llm")
+        files_line = (f"- Files migrated OK: {ok:,} (unchanged {tot('unchanged_ok'):,}, by rules {tot('fixed_by_rules'):,}, "
+                      f"by LLM {tot('fixed_by_llm'):,}); failed {tot('failed'):,}; blocked {tot('blocked'):,}")
     lines += [
         "## Status",
         "",
@@ -102,10 +158,10 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         f"{_pct(tot('fixed_by_rules', same_rs), tot('broken_new', same_rs))}",
         f"- Batches published: {len(sums)} (levels {min(b.get('level', 0) or 0 for b in sums)}–"
         f"{max(b.get('level', 0) or 0 for b in sums)})",
-        f"- Files migrated OK: {ok:,} (unchanged {tot('unchanged_ok'):,}, by rules {tot('fixed_by_rules'):,}, "
-        f"by LLM {tot('fixed_by_llm'):,}); failed {tot('failed'):,}; blocked {tot('blocked'):,}",
-        f"- LLM usage: {tot('llm_calls'):,} calls, {tot('total_tokens'):,} tokens, "
+        files_line,
+        f"- LLM usage in the batches: {tot('llm_calls'):,} calls, {tot('total_tokens'):,} tokens, "
         f"${sum(float(b.get('cost_usd') or 0) for b in sums):,.2f}",
+        *_lab_line(run_dir),
         "",
         "**Hit rate** = files fixed by the ruleset alone ÷ files that compile under "
         f"{from_v} but break unchanged under {to_v} (\"broken\"). Files that need no change, or that are "
@@ -113,22 +169,55 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         "",
         "## Batches",
         "",
-        "Each batch holds files of one topological level; batch sizes double. `level retry` batches re-run "
-        "files that failed earlier in the level, with a newer ruleset.",
+        "Files are processed in dependency order: a batch holds files of one level, and a file of level d "
+        "imports only Mathlib and files of lower levels. Its migrated sources and `.olean`s are published "
+        "with the batch.",
         "",
-        "| Batch | Level | Files | Ruleset | Broken | By rules | Hit rate | By LLM | Failed | Blocked | New ruleset | Cost |",
-        "|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---|---:|",
+        "| Batch | Level | Files | Unchanged | Ruleset | Broken | By rules | Hit rate | By LLM | Needs fix | Failed | Blocked | New ruleset | Cost |",
+        "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|",
     ]
     for b in sums:
         hr = b.get("hit_rate")
         step3 = b.get("step3") or {}
+        kind = " (re-check)" if b.get("recheck") else (" (level retry)" if b.get("level_retry") else "")
         lines.append(
-            f"| `{b['batch']}`{' (level retry)' if b.get('level_retry') else ''} | {b.get('level', '')} | "
-            f"{int(b.get('total') or 0):,} | `{b.get('ruleset_used', '')}` | {int(b.get('broken_new') or 0):,} | "
+            f"| `{b['batch']}`{kind} | {b.get('level', '')} | {int(b.get('total') or 0):,} | "
+            f"{int(b.get('unchanged_ok') or 0):,} | `{b.get('ruleset_used', '')}` | {int(b.get('broken_new') or 0):,} | "
             f"{int(b.get('fixed_by_rules') or 0):,} | {'' if hr is None else f'{100 * hr:.1f}%'} | "
-            f"{int(b.get('fixed_by_llm') or 0):,} | {int(b.get('failed') or 0):,} | {int(b.get('blocked') or 0):,} | "
+            f"{int(b.get('fixed_by_llm') or 0):,} | {int(b.get('needs_fix') or 0):,} | {int(b.get('failed') or 0):,} | "
+            f"{int(b.get('blocked') or 0):,} | "
             f"{'`' + step3['ruleset_id'] + '`' if step3.get('ruleset_updated') else ''} | "
             f"${float(b.get('cost_usd') or 0):,.2f} |")
+    lines += [
+        "",
+        "### Columns",
+        "",
+        "| Column | Meaning |",
+        "|---|---|",
+        "| Batch | Batch id. **(re-check)**: not new files but earlier *needs fix* and *blocked* files, run again "
+        "because the ruleset improved. **(level retry)**: files that failed earlier in the level, run again "
+        "with a newer ruleset. |",
+        "| Level | Dependency level of the batch's files (0 = imports only Mathlib). |",
+        "| Files | Files processed in the batch. |",
+        f"| Unchanged | Compiled under {to_v} as they are; published without any change. |",
+        "| Ruleset | The rewrite ruleset applied to files that broke (`rulesets/<id>/`). |",
+        f"| Broken | Compile under {from_v} but fail unchanged under {to_v}: what the upgrade has to fix. "
+        f"Files whose original already fails under {from_v} are not counted (nothing to upgrade). |",
+        "| By rules | Broken files that compile after the ruleset was applied; published rewritten. |",
+        "| Hit rate | By rules ÷ Broken: how much of the breakage the ruleset fixed on its own. |",
+        "| By LLM | Broken files repaired per file by an LLM (0 in runs without per-file repair). |",
+        "| Needs fix | Broken files the ruleset did not fix. They feed the rule lab, which writes new rules, "
+        "and are tried again in a later re-check batch. |",
+        "| Failed | Gave up on the file: per-file repair failed, or the check timed out / hit the memory cap. |",
+        "| Blocked | Not checked: a file it imports is not migrated (yet). Re-checked once it is. |",
+        "| New ruleset | Ruleset promoted at the end of the batch by the in-loop rule synthesis (runs with "
+        "per-file repair); in streaming runs new rulesets come from the rule lab and show in *Ruleset*. |",
+        "| Cost | LLM spend of the batch (per-file repair and in-loop rule synthesis; the rule lab's spend is "
+        "not included). |",
+        "",
+        "A file can appear in several batches (e.g. *needs fix*, then *by rules* in a re-check). The status "
+        "totals above count each file once, in its latest state; `graph_status.jsonl.gz` lists them.",
+    ]
     lines += [
         "",
         "## Layout",
@@ -138,6 +227,8 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         "- `releases/<batch>_r_<j>/tarballs/level_<d>_olean*.tar.gz`: their compiled `.olean` files",
         "- `releases/<batch>_r_<j>/manifest.json`: tarball contents and checksums",
         "- `rulesets/r_<j>/`: each ruleset, uploaded with the first batch that applied it",
+        "- `graph_status.jsonl.gz`: every file processed so far with its imports and latest state "
+        "(`status`, `new_status`, `changed`, `fixed_by`, `batch`, `ruleset`)",
         "- `batches/<batch>/batch_summary.json`: counts, hit rate, Lean and LLM telemetry",
         "- `batches/<batch>/step2_logs.jsonl`: one record per file (status, errors, timings)",
         "- `batches/<batch>/llm_logs.jsonl.gz`: every fixer and rule-gen request and response",

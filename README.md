@@ -93,7 +93,44 @@ After each batch one commit lands with: that level's source + `.olean` tarballs 
 `LAB_BUCKET=b sbatch scripts/rule_gen_loop.slurm -- --init-rules auto` runs two processes in one job:
 
 - **Streamer** (`rule_gen_loop.py --no-llm --watch-ruleset OUT/lab/current`): goes through the corpus level by level and publishes every file that compiles unchanged or after the current rules (releases, `graph_status.jsonl.gz`, Hugging Face). A file still broken is marked `needs_fix` (its dependents `blocked`) and appended to `OUT/broken.jsonl`, the bucket. Before each batch it switches to the lab's newest ruleset.
-- **Rule lab** (`scripts/rule_lab.py --watch`): when b broken files are waiting, it takes them, groups them by error (a missing name keeps the name; other messages are grouped with names blanked out) and asks the `rule_gen` model for general rules per group, largest first. The prompt includes the code around each error and, for a missing name, similar names that exist in the target Mathlib plus the Mathlib commit that removed it. A proposal is applied to the whole bucket, and only the files it changes are compiled. It is kept if nothing that compiled breaks and files got fixed (or lost more errors than they gained); otherwise the model is told what happened and tries again (`--attempts`). Kept rules are published to `OUT/lab/current`. Per bucket it prints a table (group, files, decision, changed / fixed / broken, errors -/+); `OUT/lab/attempts.jsonl`, `buckets.jsonl` and `llm_logs.jsonl` keep everything.
+- **Rule lab** (`scripts/rule_lab.py --watch`): when b broken files are waiting, it takes them, groups them by error (a missing name keeps the name; other messages are grouped with names blanked out) and asks the `rule_gen` model for general rules per group, largest first. The prompt includes the code around each error and, for a missing name, similar names that exist in the target Mathlib plus the Mathlib commit that removed it. A proposal is applied to the whole bucket, and only the files it changes are compiled. It is kept if nothing that compiled breaks and files got fixed (or lost more errors than they gained); otherwise the model is told what happened and tries again (`--attempts`). Kept rules are published to `OUT/lab/current`. Per bucket it prints a table (explained below); `OUT/lab/attempts.jsonl`, `buckets.jsonl` and `llm_logs.jsonl` keep everything.
+
+**Reading the lab's table.** Example:
+
+```
+bucket_007: 30 files, compiling 0 -> 6 with l_027, 7 rule set(s) kept, $0.3017
+  group                                                        files try decision    chg  fix  brk   err-/+
+  Unknown constant `Nat.foo`                                      10   1 rejected     12    0    0    -6/+6
+  _ has already been declared                                     10   1 kept          8    3    0    -8/+0
+  Type mismatch                                                    6   1 no_rule
+```
+
+The first line summarizes the bucket: it had 30 readable files; 0 of them compiled with the lab's ruleset when the bucket was taken and 6 after; the lab's ruleset is now `l_027`; 7 proposals were kept; the model calls cost $0.30.
+
+Each row below it is one proposal (one LLM call) for one error group:
+
+| Column | Meaning |
+|---|---|
+| `group` | The error the proposal targets. Errors about a missing name keep the name (`Unknown constant \`Nat.foo\``). Other messages have their quoted names replaced by `_`, so the same kind of error across files lands in one group. A file with several kinds of error is in several groups. |
+| `files` | How many still-broken files of the bucket have this error when the group is tried. |
+| `try` | Which attempt for this group (up to `--attempts`, default 3). After a rejected proposal the model is told what went wrong and tries again. |
+| `decision` | `kept`: the rules joined the lab's ruleset (and the streamer picks them up). `rejected`: compiled, but broke a file or did not help enough (see below). `unsafe`: not compiled, because the rules would delete or rename a declaration, change a statement (only plain renames may), or add `sorry`/`admit`/`axiom`/`native_decide`. `no_rule`: the model answered that no general rule fits (the group is not tried again in this bucket). `invalid`: nothing usable (malformed rule, unsafe regex, or rules already present). `llm_error`: the call failed. |
+| `chg` | Files of the whole bucket (not only this group) whose text the candidate rules change. Only these are compiled. `0` means the rules matched nothing. |
+| `fix` | Of those, files that did not compile before and compile now. |
+| `brk` | Of those, files that compiled before and fail now. Any break means `rejected`. |
+| `err-/+` | Error count over the changed files: errors that went away / errors that are new (counted per error kind, before vs after). `-8/+0` is clean progress; `-3/+30` means the rules made things much worse. |
+
+A proposal is **kept** when `chg > 0`, `brk = 0`, and either `fix > 0` or more errors went away than appeared. So `kept` with `fix 0` (e.g. `-1/+0`) is progress on a file that still has other errors. Empty number columns mean nothing was compiled (`no_rule`, `invalid`, `unsafe`, `llm_error`).
+
+The streamer checks again before it publishes a file fixed by rules (`rule_engine.safe_apply_ruleset`): if the ruleset's custom rules would add `sorry` & co., remove or rename a declaration, or change a statement, their output is dropped for that file (only the standard rename/module rules are kept), the file stays `needs_fix`, and the reason is logged as `rules_rejected` in `step2_logs.jsonl`. So a bad rule that got into a ruleset (for instance one kept before the lab had its safety gate) cannot publish a weakened file.
+
+To check what a run already published, use the read-only audit (it reads the originals from the `.sqf` image, so it also runs on a login node):
+
+```bash
+python3 scripts/audit_published.py --run-dir out/stream --src ../envs_0df444a.sqf --diff-out audit_diffs.txt
+```
+
+It applies the same check to every published file that the rules or the LLM changed, and lists each flagged file with its problem, the rules applied to it, and the published files that import it; `--diff-out` gets the diffs.
 
 `--init-rules auto` seeds `r_000` with the Mathlib-mined ruleset in `rules/v4.33.1-v4.34.0/` (removed-alias renames, module moves, binder changes). Rules only run on files that fail unchanged, so a ruleset can never break a file that already compiles. **Re-check:** once the ruleset has changed, the streamer goes back over the `needs_fix` and `blocked` files, level by level, before streaming on. It does this at the next level boundary, at the end of the corpus, or after `--recheck-every` batches (default 10), whichever comes first. A `needs_fix` file is compiled again only if the new rules change its text (otherwise it counts as `recheck_skipped`). A `blocked` file is re-checked once all of its dependencies compile, so a fix carries over to its dependents in the same re-check. Re-check batches are published like any other (`"recheck": true` in `batch_summary.json`). `--no-recheck` turns it off. `LAB_WORKERS` (default 2) sets the lab's Lean workers and `LAB_PROFILE` its `secrets.json` profile. To continue after the 2-day limit, submit again with `-- --resume` (the lab's state is kept in `OUT/lab/`). The lab can also run on its own: `python3 scripts/rule_lab.py --run-dir OUT --src SRC --new-ws WS --bucket-size 100 [--flush]`.
 
@@ -157,6 +194,7 @@ PYTHONPATH=. python3 -m unittest discover -s tests
 | `scripts/rule_gen_loop.py`, `rule_gen_loop.slurm` | Steps 1–3: parallel depth-layered `v4.33.1` compile, `v4.34.0` rules + LLM repair, rule synthesis, A/B gating, releases |
 | `scripts/hf_push.py` | Commit each finished batch (tarballs, logs, ruleset, README with last ruleset + hit rate) to a public Hugging Face dataset repo; used by `rule_gen_loop.py --hf-repo`, also runnable by hand |
 | `scripts/rule_lab.py`, `run_with_lab.sh` | Rule lab: buckets of broken files from a `--no-llm` stream -> rules verified by compiling only the files they change |
+| `scripts/audit_published.py` | Read-only audit of a run's changed published files: statement changes, removed declarations, `sorry` & co. |
 | `scripts/fixer_edits.py` | Fixer prompts with the errors and the relevant part of the file; applies the model's search/replace edits |
 | `scripts/lean_stage.py` | Copy toolchains and Mathlib `.olean`s to node-local disk once per node (parallel copy, freshness check) |
 | `scripts/diagnose_batch.py` | Read-only summary of a batch: failing originals grouped by error, every LLM exchange with its outcome |

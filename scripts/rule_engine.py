@@ -297,6 +297,46 @@ def apply_ruleset(src: str, ruleset_dir: Path, errors: list[str] | None = None) 
     return text, edits, amb
 
 
+def rewrite_problems(src: str, base: str, text: str) -> list[str]:
+    """Why `text` (the full ruleset's output) may not be published for `src`, given `base` (the output of
+    the standard rename/module rules alone): it adds sorry & co. (reward.FORBIDDEN), or the custom rules
+    remove/rename a declaration or change a statement. Statements may change through the standard rules
+    only (renamed Mathlib names appear in statements); compiling is not enough, since deleting a theorem
+    or adding a hypothesis also 'fixes' a file."""
+    from reward import forbidden_counts, headers
+    out = []
+    fb, fa = forbidden_counts(src), forbidden_counts(text)
+    added = [w for w in fb if fa[w] > fb[w]]
+    if added:
+        out.append("adds " + "/".join(added))
+    if text != base:
+        hb, ht = headers(base), headers(text)
+        gone = [n for n in hb if n not in ht]
+        if gone:
+            out.append("removes or renames declaration(s) " + ", ".join(gone[:3]))
+        changed = [n for n in hb if n in ht and ht[n] != hb[n]]
+        if changed:
+            out.append("changes the statement of " + ", ".join(changed[:3]))
+    return out
+
+
+def safe_apply_ruleset(src: str, ruleset_dir: Path, errors: list[str] | None = None
+                       ) -> tuple[str, list[dict], list[str]]:
+    """apply_ruleset, but never returns a rewrite that rewrite_problems() objects to: it then falls back
+    to the standard rules' output (or to `src` if even that adds a forbidden construct).
+    Returns (text, edits, problems); problems is empty when the full output was kept."""
+    text, edits, _ = apply_ruleset(src, ruleset_dir, errors)
+    if text == src:
+        return text, edits, []
+    base, base_edits, _ = apply_rules.apply(src, _rules_for(ruleset_dir))
+    problems = rewrite_problems(src, base, text)
+    if not problems:
+        return text, edits, []
+    if rewrite_problems(src, base, base):
+        return src, [], problems
+    return base, list(base_edits), problems
+
+
 def ruleset_summary(ruleset_dir: Path) -> dict:
     counts = {}
     total_bytes = 0

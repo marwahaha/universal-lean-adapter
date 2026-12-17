@@ -262,9 +262,85 @@ class StreamerTest(unittest.TestCase):
             # FakePool would accept the sorry; the end-of-run re-check sees the same rule output and skips it.
             self.assertEqual(_statuses(out)["Definitions.D1"], ["needs_fix", "needs_fix"])
             rec = json.loads((out / "batches" / "b_001" / "step2_logs.jsonl").read_text().splitlines()[0])
-            self.assertEqual(rec["rules_rejected"], "added a forbidden construct")
+            self.assertEqual(rec["rules_rejected"], "adds sorry")
             again = json.loads((out / "batches" / "b_002" / "step2_logs.jsonl").read_text().splitlines()[0])
             self.assertEqual(again["recheck"], "rules_unchanged")
+
+    def test_streamer_drops_rule_output_that_changes_statements_or_removes_declarations(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            # S: the rules add a hypothesis; R: they delete a declaration; P: they only touch a proof.
+            (src / "Definitions" / "S.lean").write_text("theorem s (n : Nat) : n = n := OldApi\n")
+            (src / "Definitions" / "R.lean").write_text("theorem dup : True := OldApi\ntheorem r : True := trivial\n")
+            (src / "Definitions" / "P.lean").write_text("theorem p : True := OldApi\n")
+            step0 = root / "step0"
+            fp_step0_graph.build_step0(src, step0, ("Definitions", "Theorems", "Solutions"), workers=1)
+            bad = root / "bad_rules"
+            rule_engine.init_ruleset(bad)
+            rules = [
+                {"id": "add_hyp", "kind": "regex", "pattern": r"\(n : Nat\)", "replacement": "(n : Nat) (h : 0 < n)"},
+                {"id": "drop_dup", "kind": "regex", "pattern": r"theorem dup[^\n]*\n", "replacement": ""},
+                {"id": "proof", "kind": "regex", "pattern": "OldApi", "replacement": "rfl"},
+            ]
+            (bad / "custom_rules.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rules))
+            out = root / "out"
+            rule_gen_loop.run_loop(
+                _make_args(step0, src, out, root, llm=False, adopt_ruleset=bad), fixer_client=None,
+                rulegen_client=None, old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            st = _statuses(out)
+            self.assertEqual(st["Definitions.P"], ["fixed_by_rules"])
+            self.assertEqual(st["Definitions.S"][0], "needs_fix")
+            self.assertEqual(st["Definitions.R"][0], "needs_fix")
+            recs = {}
+            for log in sorted(out.glob("batches/*/step2_logs.jsonl")):
+                for r in map(json.loads, log.read_text().splitlines()):
+                    recs.setdefault(r["module"], r)          # first pass, not the re-check
+            self.assertIn("changes the statement of s", recs["Definitions.S"]["rules_rejected"])
+            self.assertIn("removes or renames declaration(s) dup", recs["Definitions.R"]["rules_rejected"])
+            self.assertNotIn("rules_rejected", recs["Definitions.P"])
+            self.assertFalse((out / "migrated_src" / "Definitions" / "S.lean").exists())
+
+    def test_audit_published_flags_a_weakened_statement_and_its_dependents(self):
+        import contextlib, io
+        import audit_published
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            (src / "Definitions" / "P.lean").write_text("theorem p (n : Nat) : n = n := OldApi\n")
+            (src / "Definitions" / "Q.lean").write_text("theorem q : True := OldApi\n")
+            (src / "Solutions" / "U.lean").write_text("import Definitions.P\ntheorem u : True := trivial\n")
+            step0 = root / "step0"
+            fp_step0_graph.build_step0(src, step0, ("Definitions", "Theorems", "Solutions"), workers=1)
+            rs = root / "rs"
+            rule_engine.init_ruleset(rs)
+            (rs / "custom_rules.jsonl").write_text(json.dumps(
+                {"id": "proof", "kind": "regex", "pattern": "OldApi", "replacement": "rfl"}) + "\n")
+            out = root / "out"
+            rule_gen_loop.run_loop(
+                _make_args(step0, src, out, root, llm=False, adopt_ruleset=rs), fixer_client=None,
+                rulegen_client=None, old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"),
+                emit_fn=lambda ver, rt, rel: (True, 0.0, 1),
+            )
+            # what an unguarded rule did in a real run: published with an extra hypothesis
+            pub = out / "migrated_src" / "Definitions" / "P.lean"
+            pub.write_text(pub.read_text().replace("(n : Nat)", "(n : Nat) (h : 0 < n)"))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                audit_published.main(["--run-dir", str(out), "--src", str(src), "--diff-out", str(root / "d.txt")])
+            text = buf.getvalue()
+            self.assertIn("FLAG Definitions.P", text)
+            self.assertIn("changes the statement of p", text)
+            self.assertIn("published files importing it: 1 (Solutions.U)", text)
+            self.assertNotIn("FLAG Definitions.Q", text)
+            self.assertIn("audited 2 changed published files", text)
+            self.assertIn("+theorem p (n : Nat) (h : 0 < n)", (root / "d.txt").read_text())
 
     def test_no_recheck_keeps_needs_fix_final(self):
         with tempfile.TemporaryDirectory() as td:

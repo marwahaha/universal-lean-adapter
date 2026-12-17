@@ -735,7 +735,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                     if br and br.get("tried"):
                         # Known broken unchanged; recompile only if the current rules change the text.
                         errs0 = br.get("errors_original") or br.get("errors") or []
-                        again, _, _ = rule_engine.apply_ruleset(orig_text, current_ruleset, errs0)
+                        again, _, _ = rule_engine.safe_apply_ruleset(orig_text, current_ruleset, errs0)
                         if _sha1(again) == br["tried"]:
                             rec["recheck"] = "rules_unchanged"
                             with state_lock:
@@ -790,13 +790,13 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 with state_lock:
                     b_stats["broken_new"] += 1   # compiles under from_v, breaks unchanged under to_v
 
-                rewritten, edits, _ = rule_engine.apply_ruleset(orig_text, current_ruleset, d_unch["errors"])
+                # A rule must never "fix" a file with sorry & co., by deleting/renaming a declaration or by
+                # changing a statement: such output is dropped (the standard rename rules' output is kept).
+                rewritten, edits, problems = rule_engine.safe_apply_ruleset(
+                    orig_text, current_ruleset, d_unch["errors"])
                 rules_out = rewritten          # what the rules produce (the re-check compares against this)
-                fb0, fa0 = forbidden_counts(orig_text), forbidden_counts(rewritten)
-                if any(fa0[w] > fb0[w] for w in fb0):
-                    # a rule must never "fix" a file with sorry & co.: ignore its output for this file
-                    rec["rules_rejected"] = "added a forbidden construct"
-                    rewritten, edits = orig_text, []
+                if problems:
+                    rec["rules_rejected"] = "; ".join(problems)
                 rec["rule_edits"] = edits
                 cur_text, cur_errs = orig_text, d_unch["errors"]
                 if edits and rewritten != orig_text:
