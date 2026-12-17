@@ -208,7 +208,7 @@ def apply_rules_to(f: LabFile, ruleset: Path) -> str:
     return rule_engine.apply_ruleset(f.orig, ruleset, f.errors_orig)[0]
 
 
-def unsafe_changes(before: str, after: str, *, allow_statement_changes: bool) -> list[str]:
+def unsafe_changes(before: str, after: str, *, allow_statement_changes: bool, errors=None) -> list[str]:
     """Why `after` is not an acceptable rewrite of `before`: a declaration removed or renamed, a
     forbidden construct added, or (unless allowed: renames of Mathlib names appear in statements) a
     statement changed. Compiling is not enough: deleting a failing theorem also 'fixes' a file."""
@@ -218,7 +218,7 @@ def unsafe_changes(before: str, after: str, *, allow_statement_changes: bool) ->
     if added:
         out.append("adds " + "/".join(added))
     hb, ha = headers(before), headers(after)
-    gone = [n for n in hb if n not in ha]
+    gone = rule_engine.removed_declarations(hb, ha, errors)   # except names Lean says are already declared
     if gone:
         out.append("removes or renames declaration(s) " + ", ".join(gone[:3]))
     if not allow_statement_changes:
@@ -235,7 +235,8 @@ def evaluate(files: list[LabFile], ruleset: Path, checker: Checker, *, allow_sta
     ev = {"changed": len(changed), "fixed": [], "broke": [], "removed": 0, "added": 0,
           "new_errors": [], "after": {}, "unsafe": []}
     for f in changed:
-        why = unsafe_changes(f.text, texts[f.module], allow_statement_changes=allow_statement_changes)
+        why = unsafe_changes(f.text, texts[f.module], allow_statement_changes=allow_statement_changes,
+                             errors=f.errors_orig + f.errors)
         if why:
             ev["unsafe"].append(f"{f.module}: {'; '.join(why)}")
     if ev["unsafe"]:                  # not compiled: rejected whatever Lean says

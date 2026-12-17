@@ -20,6 +20,7 @@ environment. The token is never read from or written to this repository. Push st
 pending batches) is kept in RUN_DIR/hf_state.json, so a run that resumes also retries pending pushes.
 """
 import argparse
+import hashlib
 import gzip
 import json
 import queue
@@ -65,7 +66,7 @@ def _final_counts(run_dir: Path) -> dict | None:
     p = run_dir / "graph_status.jsonl.gz"
     if not p.is_file():
         return None
-    c = {k: 0 for k in ("files", "ok", "unchanged_ok", "fixed_by_rules", "fixed_by_llm", "needs_fix",
+    c = {k: 0 for k in ("files", "ok", "unchanged_ok", "fixed_by_rules", "fixed_by_llm", "fixed_by_human", "needs_fix",
                         "blocked", "source", "other")}
     with gzip.open(p, "rt", encoding="utf-8") as fh:
         for line in fh:
@@ -74,7 +75,7 @@ def _final_counts(run_dir: Path) -> dict | None:
             st, ns = r.get("status") or "", r.get("new_status")
             if ns == "ok":
                 c["ok"] += 1
-                if st in ("unchanged_ok", "fixed_by_rules", "fixed_by_llm"):
+                if st in ("unchanged_ok", "fixed_by_rules", "fixed_by_llm", "fixed_by_human"):
                     c[st] += 1
             elif ns == "needs_fix":
                 c["needs_fix"] += 1
@@ -142,7 +143,8 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
     if final:
         # From graph_status.jsonl.gz: each file once, in its latest state (a re-check may have fixed it).
         files_line = (f"- Files processed: {final['files']:,}. Migrated OK: {final['ok']:,} (unchanged "
-                      f"{final['unchanged_ok']:,}, by rules {final['fixed_by_rules']:,}, by LLM {final['fixed_by_llm']:,}); "
+                      f"{final['unchanged_ok']:,}, by rules {final['fixed_by_rules']:,}, by LLM {final['fixed_by_llm']:,}, "
+                      f"by hand {final['fixed_by_human']:,}); "
                       f"needs fix {final['needs_fix']:,}; blocked {final['blocked']:,}; "
                       f"original fails under {from_v} {final['source']:,}; other failures {final['other']:,}")
     else:
@@ -173,8 +175,8 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         "imports only Mathlib and files of lower levels. Its migrated sources and `.olean`s are published "
         "with the batch.",
         "",
-        "| Batch | Level | Files | Unchanged | Ruleset | Broken | By rules | Hit rate | By LLM | Needs fix | Failed | Blocked | New ruleset | Cost |",
-        "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|",
+        "| Batch | Level | Files | Unchanged | Ruleset | Broken | By rules | Hit rate | By LLM | By hand | Needs fix | Failed | Blocked | New ruleset | Cost |",
+        "|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
     ]
     for b in sums:
         hr = b.get("hit_rate")
@@ -184,7 +186,8 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
             f"| `{b['batch']}`{kind} | {b.get('level', '')} | {int(b.get('total') or 0):,} | "
             f"{int(b.get('unchanged_ok') or 0):,} | `{b.get('ruleset_used', '')}` | {int(b.get('broken_new') or 0):,} | "
             f"{int(b.get('fixed_by_rules') or 0):,} | {'' if hr is None else f'{100 * hr:.1f}%'} | "
-            f"{int(b.get('fixed_by_llm') or 0):,} | {int(b.get('needs_fix') or 0):,} | {int(b.get('failed') or 0):,} | "
+            f"{int(b.get('fixed_by_llm') or 0):,} | {int(b.get('fixed_by_human') or 0):,} | "
+            f"{int(b.get('needs_fix') or 0):,} | {int(b.get('failed') or 0):,} | "
             f"{int(b.get('blocked') or 0):,} | "
             f"{'`' + step3['ruleset_id'] + '`' if step3.get('ruleset_updated') else ''} | "
             f"${float(b.get('cost_usd') or 0):,.2f} |")
@@ -206,6 +209,7 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         "| By rules | Broken files that compile after the ruleset was applied; published rewritten. |",
         "| Hit rate | By rules ÷ Broken: how much of the breakage the ruleset fixed on its own. |",
         "| By LLM | Broken files repaired per file by an LLM (0 in runs without per-file repair). |",
+        "| By hand | Broken files fixed by a person (see *Fixing files by hand*), checked like rule fixes. |",
         "| Needs fix | Broken files the ruleset did not fix. They feed the rule lab, which writes new rules, "
         "and are tried again in a later re-check batch. |",
         "| Failed | Gave up on the file: per-file repair failed, or the check timed out / hit the memory cap. |",
@@ -217,6 +221,14 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         "",
         "A file can appear in several batches (e.g. *needs fix*, then *by rules* in a re-check). The status "
         "totals above count each file once, in its latest state; `graph_status.jsonl.gz` lists them.",
+        "",
+        "## Fixing files by hand",
+        "",
+        "`failures/` holds every file that is not migrated, with Lean's errors and its original source, the "
+        "ones that block the most other files first. To contribute a fix, open a pull request on this dataset "
+        "that adds the fixed file as `contributions/<path>`; the rules (compile under the new version, keep "
+        "every statement, no `sorry`) are in `failures/README.md`. Accepted fixes are published as *by hand* "
+        "in a later batch.",
     ]
     lines += [
         "",
@@ -227,6 +239,8 @@ def render_readme(run_dir: Path, repo_id: str, from_v: str, to_v: str) -> str:
         "- `releases/<batch>_r_<j>/tarballs/level_<d>_olean*.tar.gz`: their compiled `.olean` files",
         "- `releases/<batch>_r_<j>/manifest.json`: tarball contents and checksums",
         "- `rulesets/r_<j>/`: each ruleset, uploaded with the first batch that applied it",
+        "- `failures/`: every file not migrated (yet): `index.jsonl` (errors, how many files each one blocks), "
+        "original sources in `src/`, the rules' partial output in `after_rules/`; see `failures/README.md`",
         "- `graph_status.jsonl.gz`: every file processed so far with its imports and latest state "
         "(`status`, `new_status`, `changed`, `fixed_by`, `batch`, `ruleset`)",
         "- `batches/<batch>/batch_summary.json`: counts, hit rate, Lean and LLM telemetry",
@@ -270,11 +284,27 @@ def batch_files(run_dir: Path, b_tag: str, *, include_ruleset: bool = True) -> l
     return files
 
 
+def failures_changes(run_dir: Path, pushed: dict[str, str]) -> tuple[list[tuple[str, Path]], list[str], dict]:
+    """OUT/failures/ against what was pushed before ({path_in_repo: sha1}): (files to upload, paths to
+    delete, new state). Only changed files are uploaded; files that left the folder are deleted."""
+    root = run_dir / "failures"
+    now = {}
+    if root.is_dir():
+        for p in sorted(root.rglob("*")):
+            if p.is_file() and not p.name.endswith(".partial"):
+                if _is_secret(p):
+                    raise ValueError(f"refusing to upload secret-looking file: {p}")
+                now[f"failures/{p.relative_to(root).as_posix()}"] = (hashlib.sha1(p.read_bytes()).hexdigest(), p)
+    add = [(k, p) for k, (h, p) in now.items() if pushed.get(k) != h]
+    gone = sorted(k for k in pushed if k not in now)
+    return add, gone, {k: h for k, (h, _) in now.items()}
+
+
 class HFPublisher:
     """Commits finished batches to a Hugging Face dataset repo from a background thread."""
 
     def __init__(self, repo_id: str, run_dir: Path, *, private: bool = False, from_v: str = "v4.33.1",
-                 to_v: str = "v4.34.0", api=None, op_factory=None, max_attempts: int = 4,
+                 to_v: str = "v4.34.0", api=None, op_factory=None, del_factory=None, max_attempts: int = 4,
                  retry_delay_s: float = 30.0, sleep=time.sleep):
         self.repo_id = repo_id
         self.run_dir = Path(run_dir)
@@ -282,6 +312,7 @@ class HFPublisher:
         self.from_v, self.to_v = from_v, to_v
         self.api = api
         self.op_factory = op_factory
+        self.del_factory = del_factory
         self.max_attempts = max_attempts
         self.retry_delay_s = retry_delay_s
         self.sleep = sleep
@@ -313,6 +344,9 @@ class HFPublisher:
                 return CommitOperationAdd(path_in_repo=path_in_repo,
                                           path_or_fileobj=str(src) if isinstance(src, Path) else src)
             self.op_factory = _op
+        if self.del_factory is None:
+            from huggingface_hub import CommitOperationDelete
+            self.del_factory = lambda path_in_repo: CommitOperationDelete(path_in_repo=path_in_repo)
         try:
             who = self.api.whoami()
         except Exception as exc:
@@ -413,7 +447,10 @@ class HFPublisher:
         body = json.dumps({k: summary.get(k) for k in (
             "unchanged_ok", "fixed_by_rules", "fixed_by_llm", "failed", "blocked", "broken_new", "cost_usd")}
             | ({"promoted": step3.get("ruleset_id")} if step3.get("ruleset_updated") else {}))
-        ops = [self.op_factory(p, src) for p, src in files] + [self.op_factory("README.md", readme)]
+        with self._lock:
+            f_add, f_del, f_state = failures_changes(self.run_dir, dict(self.state.get("failures_files") or {}))
+        ops = ([self.op_factory(p, src) for p, src in files + f_add] + [self.op_factory("README.md", readme)]
+               + [self.del_factory(p) for p in f_del])
         for attempt in range(1, self.max_attempts + 1):
             try:
                 self.api.create_commit(repo_id=self.repo_id, repo_type="dataset", operations=ops,
@@ -429,10 +466,12 @@ class HFPublisher:
                 self.state["pending"].remove(b_tag)
             if b_tag not in self.state["pushed"]:
                 self.state["pushed"].append(b_tag)
+            self.state["failures_files"] = f_state
             if rs and rs not in self.state["rulesets"] and any(p.startswith(f"rulesets/{rs}/") for p, _ in files):
                 self.state["rulesets"].append(rs)
             self._save()
-        log_line("hf_push", f"pushed {title} ({len(files) + 1} files)")
+        log_line("hf_push", f"pushed {title} ({len(files) + len(f_add) + 1} files"
+                 + (f", {len(f_del)} deleted)" if f_del else ")"))
 
 
 def main():

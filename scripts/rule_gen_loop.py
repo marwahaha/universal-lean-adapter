@@ -39,6 +39,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(HERE))
 
 import corpus_source
+import failures
 import fixer_edits
 import fp_step0_graph
 import hf_push
@@ -295,6 +296,11 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
     recheck_pending: dict[str, list[str]] = {}   # depth -> modules not yet queued
     recheck_queue: list[list[str]] = []      # batches of modules of the current re-check depth
     recheck_index = None                     # BrokenIndex of OUT/broken.jsonl while a re-check runs
+    # Manual fixes (scripts/accept_manual_fix.py): OUT/manual_fixes.jsonl is read from manual_offset on
+    # between batches; each new entry queues a re-check of its file, which then tries the fix first.
+    manual_offset = 0
+    manual_requested: set[str] = set()       # modules whose fix has not been tried yet
+    rdeps = None                             # module -> importers (built on the first manual fix)
     # Files the current ruleset failed on (repaired by the LLM, or still broken), carried across batches
     # until there are --min-rulegen-unresolved of them; then Step 3 synthesizes a ruleset from all of them.
     rulegen_pending: dict[str, list] = {"repairs": [], "unresolved": []}
@@ -323,6 +329,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         last_recheck_batch = int(st.get("last_recheck_batch", 0))
         recheck_pending = st.get("recheck_pending") or {}
         recheck_queue = st.get("recheck_queue") or []
+        manual_offset = int(st.get("manual_offset", 0))
+        manual_requested = set(st.get("manual_requested") or [])
         if recheck_pending or recheck_queue:
             recheck_index = BrokenIndex(out_dir / "broken.jsonl")
         for i in range(1, completed + 1):
@@ -337,6 +345,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         shutil.rmtree(out_dir / "lab", ignore_errors=True)
         (out_dir / GRAPH_STATUS).unlink(missing_ok=True)
         (out_dir / "broken.jsonl").unlink(missing_ok=True)
+        # Manual fixes (OUT/manual_fixes*) are people's work: kept, and queued again from offset 0.
+        shutil.rmtree(out_dir / failures.FAILURES, ignore_errors=True)
         rule_engine.init_ruleset(r0_dir, mode=args.init_rules, from_v=args.from_v, to_v=args.to_v)
     adopt = getattr(args, "adopt_ruleset", None)
     if adopt:
@@ -355,6 +365,34 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         if use_sqsh:
             return sqsh_archive.read_text(rel)
         return (src_arg / rel).read_text(encoding="utf-8")
+
+    def _read_originals(rels: list[str]) -> dict[str, str]:
+        """Original sources for OUT/failures/src (unreadable ones are left out)."""
+        out = {}
+        for rel in rels:
+            try:
+                out[rel] = _read_orig(rel)
+            except Exception:
+                continue
+        return out
+
+    def _file_url(rel: str) -> str | None:
+        if not (formalpedia or {}).get("commit"):
+            return None
+        return corpus_source.tree_url(formalpedia).replace("/tree/", "/blob/", 1) + "/" + rel
+
+    manual_entries: dict[str, dict] = {}     # module -> latest queue entry (sha1 of the accepted text, approval)
+    for e in failures.read_manual_queue(out_dir)[0]:
+        manual_entries[e.get("module")] = e
+
+    def _manual_text(mod: str, rel: str) -> str | None:
+        """The submitted fix of `mod`, if its file still has the text that was accepted into the queue."""
+        e = manual_entries.get(mod)
+        p = out_dir / failures.MANUAL_DIR / rel
+        if not e or not p.is_file():
+            return None
+        text = p.read_text(encoding="utf-8")
+        return text if failures.sha1(text) == e.get("sha1") else None
 
     # --old-check lazy: a file is checked under from_v only when it fails under to_v (to tell "the
     # upgrade broke it" from "it was already broken"). Its dependencies may then lack from_v .oleans
@@ -440,6 +478,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             "last_recheck_batch": last_recheck_batch,
             "recheck_pending": recheck_pending,
             "recheck_queue": recheck_queue,
+            "manual_offset": manual_offset,
+            "manual_requested": sorted(manual_requested),
             "formalpedia_commit": (formalpedia or {}).get("commit"),
         }) + "\n", encoding="utf-8")
         tmp.replace(state_path)
@@ -455,6 +495,18 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
         # retry" batch (only kept when a newer ruleset exists, see the end of the batch body).
         # defer_counts are capped by --max-deferrals, so retries terminate.
         while True:
+            new_entries, manual_offset = failures.read_manual_queue(out_dir, manual_offset)
+            for e in new_entries:
+                m = e.get("module")
+                manual_entries[m] = e
+                if m in by_mod and new_status.get(m) not in (None, "ok"):
+                    manual_requested.add(m)
+                    pend = recheck_pending.setdefault(str(by_mod[m].get("depth", 0)), [])
+                    if m not in pend:
+                        pend.append(m)
+                    if recheck_index is None:
+                        recheck_index = BrokenIndex(out_dir / "broken.jsonl")
+                    log_line("rule_gen_loop", f"manual fix queued for {m}")
             new_version = _watched_ruleset(getattr(args, "watch_ruleset", None), watched_version, rulesets_dir,
                                            current_ruleset_idx + 1)
             if new_version:
@@ -487,6 +539,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 # blocked files only once every dependency compiles (earlier levels of this re-check included)
                 eligible = [m for m in mods if new_status.get(m) == "needs_fix" or (
                     new_status.get(m) == "blocked"
+                    and all(new_status.get(x) == "ok" for x in by_mod[m].get("deps", ()))) or (
+                    m in manual_requested and new_status.get(m) not in ("ok", "blocked")
                     and all(new_status.get(x) == "ok" for x in by_mod[m].get("deps", ())))]
                 size = max(args.batch_base_size, args.max_batch_size or 0)
                 recheck_queue = [eligible[i:i + size] for i in range(0, len(eligible), size)]
@@ -557,6 +611,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 "unchanged_ok": 0,
                 "fixed_by_rules": 0,
                 "fixed_by_llm": 0,
+                "fixed_by_human": 0,
                 "deferred": 0,
                 "blocked": 0,
                 "failed": 0,
@@ -730,13 +785,17 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 emit_new = not getattr(args, "skip_new_leaf_oleans", False) or row.get("in_degree", 1) > 0
                 new_olean = build_new / olean_rel if emit_new else None
                 d_unch = None
+                manual_text = _manual_text(mod, rel)
+                with state_lock:
+                    manual_requested.discard(mod)
                 if is_recheck and prev_new_status == "needs_fix" and recheck_index is not None:
                     br = recheck_index.get(mod)
                     if br and br.get("tried"):
-                        # Known broken unchanged; recompile only if the current rules change the text.
+                        # Known broken unchanged; recompile only if the current rules (or a manual fix)
+                        # change what would be tried.
                         errs0 = br.get("errors_original") or br.get("errors") or []
                         again, _, _ = rule_engine.safe_apply_ruleset(orig_text, current_ruleset, errs0)
-                        if _sha1(again) == br["tried"]:
+                        if _tried_key(again, manual_text) == br["tried"]:
                             rec["recheck"] = "rules_unchanged"
                             with state_lock:
                                 b_stats["recheck_skipped"] += 1
@@ -790,11 +849,37 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                 with state_lock:
                     b_stats["broken_new"] += 1   # compiles under from_v, breaks unchanged under to_v
 
+                if manual_text is not None:
+                    # A fix submitted by a person (scripts/accept_manual_fix.py): same rules as for the
+                    # rewrite rules (no sorry & co., no lost declaration, statements unchanged unless a
+                    # maintainer approved exactly this text), and no new local imports.
+                    base_m = rule_engine.apply_rules.apply(orig_text, rule_engine._rules_for(current_ruleset))[0]
+                    probs = rule_engine.rewrite_problems(orig_text, base_m, manual_text, d_unch["errors"])
+                    if (probs and manual_entries.get(mod, {}).get("statement_change_approved")
+                            and all(p.startswith("changes the statement") for p in probs)):
+                        probs = []
+                    new_local = failures.local_imports(manual_text) - failures.local_imports(orig_text)
+                    if new_local:
+                        probs.append("imports new local file(s) " + ", ".join(sorted(new_local)[:3]))
+                    if probs:
+                        rec["manual_fix"] = {"accepted": False, "reason": "; ".join(probs)}
+                    else:
+                        d_man = _check(new_pool, mod, manual_text, new_olean)
+                        rec["lean_calls"] += d_man["lean_calls"]
+                        rec["kernel_wall_s"] += d_man["kernel_wall_s"]
+                        rec["heartbeats"] += d_man["heartbeats"]
+                        if d_man["ok"]:
+                            rec["manual_fix"] = {"accepted": True}
+                            _succeed(manual_text, "fixed_by_human", "human", d_man)
+                            return
+                        rec["manual_fix"] = {"accepted": False, "errors": [str(e) for e in d_man["errors"][:10]]}
+
                 # A rule must never "fix" a file with sorry & co., by deleting/renaming a declaration or by
                 # changing a statement: such output is dropped (the standard rename rules' output is kept).
                 rewritten, edits, problems = rule_engine.safe_apply_ruleset(
                     orig_text, current_ruleset, d_unch["errors"])
                 rules_out = rewritten          # what the rules produce (the re-check compares against this)
+                rec["errors_unchanged"] = [str(e) for e in d_unch["errors"][:10]]   # for audit_published.py
                 if problems:
                     rec["rules_rejected"] = "; ".join(problems)
                 rec["rule_edits"] = edits
@@ -817,7 +902,8 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
                         new_status[mod] = "needs_fix"
                         b_stats["needs_fix"] += 1
                         broken_records.append({
-                            "tried": _sha1(rules_out),     # the re-check skips it until the rules' output changes
+                            # the re-check skips it until the rules' output (or the manual fix) changes
+                            "tried": _tried_key(rules_out, manual_text),
                             "module": mod, "path": rel, "depth": row.get("depth", 0),
                             "deps": list(row.get("deps", ())), "batch": b_tag,
                             "ruleset": f"r_{current_ruleset_idx:03d}",
@@ -1185,6 +1271,33 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
             (b_out / "batch_summary.json").write_text(json.dumps(b_stats, indent=2) + "\n", encoding="utf-8")
             all_batch_summaries.append(b_stats)
             update_graph_status(out_dir, batch_logs, by_mod, old_status, new_status)
+            # Files fixed by hand: re-check the files blocked behind them now (level by level), rather
+            # than at the next ruleset change.
+            human_fixed = [r["module"] for r in batch_logs if r.get("status") == "fixed_by_human"]
+            if human_fixed:
+                if rdeps is None:
+                    rdeps = defaultdict(list)
+                    for r in rows:
+                        for d in r.get("deps", ()):
+                            rdeps[d].append(r["module"])
+                seen_h, stack = set(), list(human_fixed)
+                while stack:
+                    for d in rdeps.get(stack.pop(), ()):
+                        if d not in seen_h and new_status.get(d) == "blocked":
+                            seen_h.add(d)
+                            stack.append(d)
+                            pend = recheck_pending.setdefault(str(by_mod[d].get("depth", 0)), [])
+                            if d not in pend:
+                                pend.append(d)
+                if seen_h and recheck_index is None:
+                    recheck_index = BrokenIndex(out_dir / "broken.jsonl")
+            try:
+                f_counts = failures.update(out_dir, read_originals=_read_originals, rulesets_dir=rulesets_dir,
+                                           file_url=_file_url, batch_logs=batch_logs)
+                b_stats["not_migrated"] = f_counts
+                (b_out / "batch_summary.json").write_text(json.dumps(b_stats, indent=2) + "\n", encoding="utf-8")
+            except Exception as exc:      # the export must never stop the run
+                log_line("rule_gen_loop", f"[{b_tag}] failures/ export failed: {type(exc).__name__}: {exc}"[:300])
             _save_state(b_idx)
             if publisher is not None:
                 publisher.submit(b_tag)   # background commit; never blocks or aborts the loop
@@ -1221,7 +1334,7 @@ def run_loop(args, *, fixer_client=None, rulegen_client=None,
 
 
 GRAPH_STATUS = "graph_status.jsonl.gz"
-_FIXED_BY = {"fixed_by_rules": "rules", "fixed_by_llm": "llm"}
+_FIXED_BY = {"fixed_by_rules": "rules", "fixed_by_llm": "llm", "fixed_by_human": "human"}
 
 
 def update_graph_status(out_dir: Path, batch_logs: list[dict], by_mod: dict, old_status: dict,
@@ -1275,6 +1388,7 @@ _OUTCOME_LABELS = {
     "unchanged_ok": "no change",
     "fixed_by_rules": "fixed by rules",
     "fixed_by_llm": "fixed by LLM",
+    "fixed_by_human": "fixed by hand",
     "source_error": "original fails to compile",
     "source_timeout": "original timed out",
     "source_worker_failure": "Lean worker crashed (original)",
@@ -1307,6 +1421,11 @@ def _infra_failure(d: dict) -> str | None:
 
 
 RECHECK_STATUSES = ("needs_fix", "blocked")
+
+
+def _tried_key(rules_out: str, manual_text: str | None) -> str:
+    """What a needs_fix file was tried with: the rules' output, plus the manual fix if there was one."""
+    return _sha1(rules_out) if manual_text is None else _sha1(rules_out + "\0manual\0" + manual_text)
 
 
 def _sha1(text: str) -> str:

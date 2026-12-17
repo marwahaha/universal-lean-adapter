@@ -4,7 +4,8 @@
 For each such file, compares the published text (OUT/migrated_src/<path>) with the original (--src) the
 way the streamer's publish guard does (rule_engine.rewrite_problems): sorry & co. added, a declaration
 removed or renamed, or a statement changed by anything other than the standard rename/module rules of
-the ruleset the file was fixed with. Compiling is not enough: deleting a theorem or adding a hypothesis
+the ruleset the file was fixed with (removing a declaration Lean reported as `already declared` is fine;
+runs before that was logged show those as flagged too). Compiling is not enough: deleting a theorem or adding a hypothesis
 also "fixes" a file. Flagged files are listed with the published files that import them (directly or
 not), and their diffs are written to --diff-out.
 
@@ -25,7 +26,7 @@ import apply_rules        # noqa: E402
 import rule_engine        # noqa: E402
 import squashfs_reader    # noqa: E402
 
-CHANGED = ("fixed_by_rules", "fixed_by_llm")
+CHANGED = ("fixed_by_rules", "fixed_by_llm", "fixed_by_human")
 
 
 class Originals:
@@ -73,24 +74,29 @@ def published_dependents(mod: str, rev: dict, status: dict) -> list[str]:
     return sorted(seen)
 
 
+class Unreadable(Exception):
+    """The original or the published text could not be read: the file was not audited."""
+
+
 def audit(run_dir: Path, originals: Originals, *, only: set[str] | None = None):
-    """Yields (record, problems, original, published) for every changed published file."""
+    """Yields (record, problems, original, published) for every changed published file; problems is an
+    Unreadable exception instead of a list when the file could not be compared."""
     for mod, r in sorted(latest_records(run_dir).items()):
         if r.get("status") not in CHANGED or (only and mod not in only):
             continue
         pub_path = run_dir / "migrated_src" / r["path"]
         if not pub_path.is_file():
-            yield r, ["published file missing from migrated_src"], "", ""
+            yield r, Unreadable("published file missing from migrated_src"), "", ""
             continue
         try:
             orig = originals.read(r["path"])
         except Exception as exc:
-            yield r, [f"cannot read the original: {type(exc).__name__}: {exc}"], "", ""
+            yield r, Unreadable(f"cannot read the original: {type(exc).__name__}: {exc}"), "", ""
             continue
         pub = pub_path.read_text(encoding="utf-8")
         ruleset = run_dir / "rulesets" / str(r.get("ruleset") or "")
         base = apply_rules.apply(orig, rule_engine._rules_for(ruleset))[0] if ruleset.is_dir() else orig
-        yield r, rule_engine.rewrite_problems(orig, base, pub), orig, pub
+        yield r, rule_engine.rewrite_problems(orig, base, pub, r.get("errors_unchanged")), orig, pub
 
 
 def main(argv=None) -> int:
@@ -103,10 +109,16 @@ def main(argv=None) -> int:
     args = ap.parse_args(argv)
 
     rev, status = dependents(args.run_dir)
-    n, flagged, diffs = 0, [], []
+    n, flagged, diffs, unread = 0, [], [], []
     by_kind = defaultdict(int)
     for r, problems, orig, pub in audit(args.run_dir, Originals(args.src, args.sqsh_prefix),
                                         only=set(args.modules) if args.modules else None):
+        if isinstance(problems, Unreadable):
+            unread.append(f"{r['module']}: {problems}")
+            if len(unread) == 3 and n == 0:        # nothing readable so far: a setup problem, not 3 bad files
+                print("NOT AUDITED: cannot read the first files:\n  " + "\n  ".join(unread), file=sys.stderr)
+                return 2
+            continue
         n += 1
         by_kind[r["status"]] += 1
         if not problems:
@@ -124,10 +136,12 @@ def main(argv=None) -> int:
             diffs.append("".join(difflib.unified_diff(
                 orig.splitlines(True), pub.splitlines(True), f"original/{r['path']}", f"published/{r['path']}")))
     print(f"\naudited {n} changed published files ({dict(by_kind)}); flagged {len(flagged)}")
+    if unread:
+        print(f"NOT AUDITED: {len(unread)} file(s) could not be read:\n  " + "\n  ".join(unread[:20]))
     if args.diff_out:
         args.diff_out.write_text("\n".join(diffs), encoding="utf-8")
         print(f"diffs of flagged files: {args.diff_out}")
-    return 0
+    return 1 if unread else 0
 
 
 if __name__ == "__main__":

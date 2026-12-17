@@ -297,12 +297,30 @@ def apply_ruleset(src: str, ruleset_dir: Path, errors: list[str] | None = None) 
     return text, edits, amb
 
 
-def rewrite_problems(src: str, base: str, text: str) -> list[str]:
+_DUP_DECL = re.compile(r"`([^`]+)`[^`\n]*has already been declared")
+
+
+def clashing_names(errors) -> set[str]:
+    """Last name components of the declarations Lean reports as `X` has already been declared (the
+    library now has X, so the file's own copy must go or be renamed)."""
+    return {m.group(1).removeprefix("_root_.").split(".")[-1]
+            for e in errors or () for m in _DUP_DECL.finditer(str(e))}
+
+
+def removed_declarations(before_headers: dict, after_headers: dict, errors=None) -> list[str]:
+    """Declarations of `before` missing from `after`, except those Lean reported as already declared."""
+    allowed = clashing_names(errors)
+    return [n for n in before_headers if n not in after_headers
+            and n.removeprefix("_root_.").split(".")[-1] not in allowed]
+
+
+def rewrite_problems(src: str, base: str, text: str, errors=None) -> list[str]:
     """Why `text` (the full ruleset's output) may not be published for `src`, given `base` (the output of
     the standard rename/module rules alone): it adds sorry & co. (reward.FORBIDDEN), or the custom rules
     remove/rename a declaration or change a statement. Statements may change through the standard rules
     only (renamed Mathlib names appear in statements); compiling is not enough, since deleting a theorem
-    or adding a hypothesis also 'fixes' a file."""
+    or adding a hypothesis also 'fixes' a file. A declaration may be removed or renamed only if `errors`
+    (Lean's errors for `src`) say its name `has already been declared`: the library now provides it."""
     from reward import forbidden_counts, headers
     out = []
     fb, fa = forbidden_counts(src), forbidden_counts(text)
@@ -311,7 +329,7 @@ def rewrite_problems(src: str, base: str, text: str) -> list[str]:
         out.append("adds " + "/".join(added))
     if text != base:
         hb, ht = headers(base), headers(text)
-        gone = [n for n in hb if n not in ht]
+        gone = removed_declarations(hb, ht, errors)
         if gone:
             out.append("removes or renames declaration(s) " + ", ".join(gone[:3]))
         changed = [n for n in hb if n in ht and ht[n] != hb[n]]
@@ -329,10 +347,10 @@ def safe_apply_ruleset(src: str, ruleset_dir: Path, errors: list[str] | None = N
     if text == src:
         return text, edits, []
     base, base_edits, _ = apply_rules.apply(src, _rules_for(ruleset_dir))
-    problems = rewrite_problems(src, base, text)
+    problems = rewrite_problems(src, base, text, errors)
     if not problems:
         return text, edits, []
-    if rewrite_problems(src, base, base):
+    if rewrite_problems(src, base, base, errors):
         return src, [], problems
     return base, list(base_edits), problems
 

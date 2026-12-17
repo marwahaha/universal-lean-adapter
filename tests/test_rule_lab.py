@@ -341,6 +341,190 @@ class StreamerTest(unittest.TestCase):
             self.assertNotIn("FLAG Definitions.Q", text)
             self.assertIn("audited 2 changed published files", text)
             self.assertIn("+theorem p (n : Nat) (h : 0 < n)", (root / "d.txt").read_text())
+            # an unreadable corpus is a setup error, not a list of flagged files
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                rc = audit_published.main(["--run-dir", str(out), "--src", str(root / "missing")])
+            self.assertEqual(rc, 1)
+            (src / "Definitions" / "Q.lean").unlink()
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = audit_published.main(["--run-dir", str(out), "--src", str(src)])
+            self.assertEqual(rc, 1)
+            self.assertIn("NOT AUDITED: 1 file(s)", buf.getvalue())
+            self.assertIn("flagged 1", buf.getvalue())
+
+    def test_a_copy_of_a_library_lemma_may_go_only_when_lean_reports_the_clash(self):
+        src = ("-- Lean 4.33.1 equivalents\nprivate theorem ite_eq_left (h : p) : True := trivial\n"
+               "theorem _root_.Foo.bar : True := trivial\ntheorem main (n : Nat) : n = n := rfl\n")
+        gone = src.replace("private theorem ite_eq_left (h : p) : True := trivial\n", "") \
+                  .replace("_root_.Foo.bar", "_root_.Foo.bar_compat_old")
+        clash = ["5:0: a non-private declaration `ite_eq_left` has already been declared",
+                 "6:0: `Foo.bar` has already been declared"]
+        self.assertEqual(rule_engine.rewrite_problems(src, src, gone, clash), [])
+        self.assertIn("removes or renames declaration(s)", rule_engine.rewrite_problems(src, src, gone, [])[0])
+        self.assertIn("removes or renames declaration(s)", rule_engine.rewrite_problems(src, src, gone, clash[:1])[0])
+        # the clash never licenses a statement change or deleting another declaration
+        weaker = gone.replace("(n : Nat)", "(n : Nat) (h : 0 < n)")
+        self.assertEqual(rule_engine.rewrite_problems(src, src, weaker, clash), ["changes the statement of main"])
+        no_main = gone.replace("theorem main (n : Nat) : n = n := rfl\n", "")
+        self.assertEqual(rule_engine.rewrite_problems(src, src, no_main, clash),
+                         ["removes or renames declaration(s) main"])
+        self.assertEqual(rule_lab.unsafe_changes(src, gone, allow_statement_changes=False, errors=clash), [])
+        self.assertTrue(rule_lab.unsafe_changes(src, gone, allow_statement_changes=False))
+
+    def test_revert_published_unpublishes_a_file_and_its_dependents_and_resume_rechecks(self):
+        import contextlib, gzip, io
+        import revert_published
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            (src / "Definitions" / "P.lean").write_text("theorem p : True := OldApi\n")
+            (src / "Definitions" / "Q.lean").write_text("theorem q : True := OldApi\n")
+            (src / "Solutions" / "U.lean").write_text("import Definitions.P\ntheorem u : True := trivial\n")
+            step0 = root / "step0"
+            fp_step0_graph.build_step0(src, step0, ("Definitions", "Theorems", "Solutions"), workers=1)
+            rs = root / "rs"
+            rule_engine.init_ruleset(rs)
+            (rs / "custom_rules.jsonl").write_text(
+                json.dumps({"id": "bad", "kind": "regex", "pattern": "p : True := OldApi",
+                            "replacement": "p : True := trivial"}) + "\n" +
+                json.dumps({"id": "good", "kind": "regex", "pattern": "q : True := OldApi",
+                            "replacement": "q : True := trivial"}) + "\n")
+            out = root / "out"
+            run = lambda **kw: rule_gen_loop.run_loop(  # noqa: E731
+                _make_args(step0, src, out, root, llm=False, **kw), fixer_client=None, rulegen_client=None,
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"), emit_fn=lambda v, rt, rel: (True, 0.0, 1))
+            run(adopt_ruleset=rs)
+            gs = lambda: {r["module"]: r for r in map(json.loads, gzip.open(out / "graph_status.jsonl.gz", "rt"))}  # noqa: E731
+            self.assertEqual({m: r["new_status"] for m, r in gs().items()},
+                             {"Definitions.P": "ok", "Definitions.Q": "ok", "Solutions.U": "ok"})
+            p_batch = gs()["Definitions.P"]["batch"]
+
+            argv = ["--run-dir", str(out), "--step0-dir", str(step0), "--remove-rules", "bad",
+                    "--modules", "Definitions.P", "--force"]
+            with contextlib.redirect_stdout(io.StringIO()) as dry:
+                revert_published.main(argv)
+            self.assertIn("revert: Solutions.U", dry.getvalue())
+            self.assertEqual(gs()["Definitions.P"]["new_status"], "ok")          # dry run: nothing changed
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(revert_published.main(argv + ["--apply"]), 0)
+
+            st = json.loads((out / "loop_state.json").read_text())
+            self.assertEqual(st["new_status"]["Definitions.P"], "needs_fix")
+            self.assertEqual(st["new_status"]["Solutions.U"], "blocked")
+            self.assertEqual(st["new_status"]["Definitions.Q"], "ok")
+            self.assertFalse((out / "migrated_src" / "Definitions" / "P.lean").exists())
+            g = gs()
+            self.assertEqual((g["Definitions.P"]["status"], g["Solutions.U"]["status"]), ("needs_fix", "blocked"))
+            summ = json.loads((out / "batches" / p_batch / "batch_summary.json").read_text())
+            self.assertEqual((summ["fixed_by_rules"], summ["needs_fix"]), (0, 1))
+            self.assertEqual(summ["reverted"][0]["module"], "Definitions.P")
+            manifests = " ".join(p.read_text() for p in out.glob("releases/*/manifest.json"))
+            self.assertNotIn("P.lean", manifests)
+            self.assertNotIn("U.lean", manifests)
+            self.assertIn("Q.lean", manifests)
+            live = (out / "rulesets" / f"r_{st['current_ruleset_idx']:03d}" / "custom_rules.jsonl").read_text()
+            self.assertNotIn('"bad"', live)
+            self.assertIn('"good"', live)
+
+            run(adopt_ruleset=None, resume=True)        # the queued re-check retries P without the bad rule
+            g = gs()
+            self.assertEqual({m: r["new_status"] for m, r in g.items()},
+                             {"Definitions.P": "needs_fix", "Definitions.Q": "ok", "Solutions.U": "blocked"})
+            self.assertGreater(len(_statuses(out)["Definitions.P"]), 1)
+
+    def test_failures_export_and_manual_fixes_end_to_end(self):
+        import contextlib, gzip, io
+        import accept_manual_fix
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            (src / "Definitions" / "P.lean").write_text("theorem p : True := OldApi\n")
+            (src / "Definitions" / "R.lean").write_text("theorem r (n : Nat) : n = n := OldApi\n")
+            (src / "Definitions" / "Q.lean").write_text("theorem q : True := trivial\n")
+            (src / "Solutions" / "U.lean").write_text("import Definitions.P\ntheorem u : True := trivial\n")
+            step0 = root / "step0"
+            fp_step0_graph.build_step0(src, step0, ("Definitions", "Theorems", "Solutions"), workers=1)
+            out = root / "out"
+            run = lambda **kw: rule_gen_loop.run_loop(  # noqa: E731
+                _make_args(step0, src, out, root, llm=False, **kw), fixer_client=None, rulegen_client=None,
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"), emit_fn=lambda v, rt, rel: (True, 0.0, 1))
+            run()
+            index = lambda: [json.loads(l) for l in (out / "failures" / "index.jsonl").read_text().splitlines()]  # noqa: E731
+            rows = index()
+            self.assertEqual([(r["module"], r["category"], r["blocks"]) for r in rows],
+                             [("Definitions.P", "needs_fix", 1), ("Definitions.R", "needs_fix", 0)])
+            self.assertIn("unknown identifier `OldApi`", rows[0]["errors"][0])
+            self.assertEqual((out / "failures" / "src" / "Definitions" / "P.lean").read_text(),
+                             "theorem p : True := OldApi\n")
+            self.assertIn("2 file(s)", (out / "failures" / "README.md").read_text())
+
+            contrib = root / "pr" / "contributions"
+            (contrib / "Definitions").mkdir(parents=True)
+            (contrib / "Definitions" / "P.lean").write_text("theorem p : True := trivial\n")
+            (contrib / "Definitions" / "R.lean").write_text("theorem r (n : Nat) : n + 0 = n := rfl\n")
+            (contrib / "Definitions" / "Q.lean").write_text("theorem q : True := trivial\n")
+            cheat = root / "cheat" / "Definitions"
+            cheat.mkdir(parents=True)
+            (cheat / "P.lean").write_text("theorem p : True := sorry\n")
+            with contextlib.redirect_stdout(io.StringIO()) as o:
+                self.assertEqual(accept_manual_fix.main(["--run-dir", str(out), str(cheat.parent)]), 1)
+            self.assertIn("REJECT Definitions.P", o.getvalue())
+            self.assertIn("adds sorry", o.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()) as o:
+                self.assertEqual(accept_manual_fix.main(["--run-dir", str(out), str(contrib), "--note", "PR #1"]), 1)
+            text = o.getvalue()
+            self.assertIn("ACCEPT Definitions.P", text)
+            self.assertIn("NEEDS APPROVAL Definitions.R", text)
+            self.assertIn("  r:\n    - (n : Nat) : n = n\n    + (n : Nat) : n + 0 = n", text)
+            self.assertIn("REJECT Definitions.Q", text)                   # not a failing file
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(accept_manual_fix.main(["--run-dir", str(out), str(contrib / "Definitions" / "R.lean"),
+                                                         "--approve-statement-change", "Definitions.R"]), 0)
+            queue = [json.loads(l) for l in (out / "manual_fixes.jsonl").read_text().splitlines()]
+            self.assertEqual([(q["module"], q["statement_change_approved"]) for q in queue],
+                             [("Definitions.P", False), ("Definitions.R", True)])
+
+            run(resume=True)       # picks up the queue: P and R fixed by hand, then U re-checked
+            g = {r["module"]: r for r in map(json.loads, gzip.open(out / "graph_status.jsonl.gz", "rt"))}
+            self.assertEqual({m: (r["status"], r["new_status"]) for m, r in g.items()}, {
+                "Definitions.P": ("fixed_by_human", "ok"), "Definitions.R": ("fixed_by_human", "ok"),
+                "Definitions.Q": ("unchanged_ok", "ok"), "Solutions.U": ("unchanged_ok", "ok")})
+            self.assertEqual(g["Definitions.P"]["fixed_by"], "human")
+            self.assertEqual((out / "migrated_src" / "Definitions" / "P.lean").read_text(), "theorem p : True := trivial\n")
+            self.assertEqual(index(), [])
+            self.assertFalse((out / "failures" / "src" / "Definitions" / "P.lean").exists())
+
+    def test_streamer_rejects_a_manual_fix_whose_file_changed_after_acceptance(self):
+        import contextlib, io
+        import accept_manual_fix
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "fp"
+            for d in ("Definitions", "Theorems", "Solutions"):
+                (src / d).mkdir(parents=True)
+            (src / "Definitions" / "P.lean").write_text("theorem p : True := OldApi\n")
+            step0 = root / "step0"
+            fp_step0_graph.build_step0(src, step0, ("Definitions", "Theorems", "Solutions"), workers=1)
+            out = root / "out"
+            run = lambda **kw: rule_gen_loop.run_loop(  # noqa: E731
+                _make_args(step0, src, out, root, llm=False, **kw), fixer_client=None, rulegen_client=None,
+                old_pool=FakePool("v4.33.1"), new_pool=FakePool("v4.34.0"), emit_fn=lambda v, rt, rel: (True, 0.0, 1))
+            run()
+            fix = root / "Definitions" / "P.lean"
+            fix.parent.mkdir()
+            fix.write_text("theorem p : True := trivial\n")
+            with contextlib.redirect_stdout(io.StringIO()):
+                accept_manual_fix.main(["--run-dir", str(out), str(fix)])
+            # edited behind the queue's back (e.g. to add a sorry): not the text that was checked
+            (out / "manual_fixes" / "Definitions" / "P.lean").write_text("theorem p : True := sorry\n")
+            run(resume=True)
+            self.assertEqual(_statuses(out)["Definitions.P"][-1], "needs_fix")
 
     def test_no_recheck_keeps_needs_fix_final(self):
         with tempfile.TemporaryDirectory() as td:

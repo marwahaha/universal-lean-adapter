@@ -124,11 +124,35 @@ A proposal is **kept** when `chg > 0`, `brk = 0`, and either `fix > 0` or more e
 
 The streamer checks again before it publishes a file fixed by rules (`rule_engine.safe_apply_ruleset`): if the ruleset's custom rules would add `sorry` & co., remove or rename a declaration, or change a statement, their output is dropped for that file (only the standard rename/module rules are kept), the file stays `needs_fix`, and the reason is logged as `rules_rejected` in `step2_logs.jsonl`. So a bad rule that got into a ruleset (for instance one kept before the lab had its safety gate) cannot publish a weakened file.
 
-To check what a run already published, use the read-only audit (it reads the originals from the `.sqf` image, so it also runs on a login node):
+To check what a run already published, use the read-only audit. It reads the originals the way the job does, so run it in the job's container with the image mounted (a login node has no `unsquashfs` to read the `.sqf` directly):
 
 ```bash
-python3 scripts/audit_published.py --run-dir out/stream --src ../envs_0df444a.sqf --diff-out audit_diffs.txt
+singularity exec --overlay $SCRATCH/envs/overlay-15GB-500K.ext3:ro --bind ../envs_0df444a.sqf:/dataset:image-src=/ \
+  /share/apps/images/cuda12.1.1-cudnn8.9.0-devel-ubuntu22.04.2.sif /bin/bash -c 'source /ext3/env.sh; \
+  python3 scripts/audit_published.py --run-dir out/stream --src /dataset --diff-out out/stream/audit_diffs.txt'
 ```
+
+Files it could not read are listed as `NOT AUDITED` (exit code 1), not as flagged.
+
+### Files not migrated, and fixing them by hand
+
+After every batch the streamer rebuilds `OUT/failures/` (pushed to Hugging Face with the batch; files that get migrated later are deleted there):
+
+- `failures/index.jsonl`: one row per file not migrated, those blocking the most other files first: category (`needs_fix`, `failed` = timeout/memory cap, `original_broken` = already fails under the old version), `blocks`, Lean's errors after the rules and of the unchanged file, rules applied, Formalpedia link, and the state of a submitted manual fix;
+- `failures/src/<path>`: the original source; `failures/after_rules/<path>`: what the current rules make of it, when they change it;
+- `failures/README.md`: the rules for a fix, for contributors.
+
+Contributors open a pull request on the dataset that adds `contributions/<path>`. To take fixes in (no Lean needed, safe while the job runs):
+
+```bash
+hf download BobBobBobBobBobBobBobBobBobBob/lean-upgrade-v4.34 --repo-type dataset --revision refs/pr/3 \
+  --include "contributions/*" --local-dir pr3
+python3 scripts/accept_manual_fix.py --run-dir out/stream pr3/contributions --note "PR #3"
+```
+
+It rejects fixes that add `sorry` & co., lose a declaration or import new local files, and shows statement changes (e.g. a Mathlib name the rules do not know yet) for review: if you agree, run it again with `--approve-statement-change MODULE` (valid for that exact text). Accepted fixes go to `OUT/manual_fixes/` and `OUT/manual_fixes.jsonl`; the streamer reads that queue between batches, compiles each fix, applies the same checks again and publishes it as `fixed_by_human` (column *By hand* on the card), then re-checks the files that were blocked behind it. A fix that fails is reported in `failures/index.jsonl` (`manual_fix`). Close the pull request afterwards rather than merging it (the fix is published through the pipeline).
+
+A rule may delete or rename one of the file's own declarations only when Lean's error for that file says the name `has already been declared` (the library now provides it: typical for compatibility copies of Mathlib lemmas); statement changes are never allowed. To undo a bad rule in a stopped run, `scripts/revert_published.py --remove-rules ID ... --modules MOD ...` prints what it would change; add `--apply` to do it, then `--resume`.
 
 It applies the same check to every published file that the rules or the LLM changed, and lists each flagged file with its problem, the rules applied to it, and the published files that import it; `--diff-out` gets the diffs.
 
@@ -195,6 +219,9 @@ PYTHONPATH=. python3 -m unittest discover -s tests
 | `scripts/hf_push.py` | Commit each finished batch (tarballs, logs, ruleset, README with last ruleset + hit rate) to a public Hugging Face dataset repo; used by `rule_gen_loop.py --hf-repo`, also runnable by hand |
 | `scripts/rule_lab.py`, `run_with_lab.sh` | Rule lab: buckets of broken files from a `--no-llm` stream -> rules verified by compiling only the files they change |
 | `scripts/audit_published.py` | Read-only audit of a run's changed published files: statement changes, removed declarations, `sorry` & co. |
+| `scripts/failures.py` | Builds `OUT/failures/` after every batch: every file not migrated, with errors, original source and the rules' partial output (pushed to HF) |
+| `scripts/accept_manual_fix.py` | Takes hand-made fixes of files in `failures/` into a running or resumed stream (checked, queued, published as `fixed_by_human`) |
+| `scripts/revert_published.py` | Stopped run: remove bad custom rules from the live rulesets and un-publish files (back to `needs_fix`, importers `blocked`, releases rebuilt, re-check queued). Dry run unless `--apply` |
 | `scripts/fixer_edits.py` | Fixer prompts with the errors and the relevant part of the file; applies the model's search/replace edits |
 | `scripts/lean_stage.py` | Copy toolchains and Mathlib `.olean`s to node-local disk once per node (parallel copy, freshness check) |
 | `scripts/diagnose_batch.py` | Read-only summary of a batch: failing originals grouped by error, every LLM exchange with its outcome |

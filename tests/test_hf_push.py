@@ -21,9 +21,15 @@ class FakeOp:
     path_or_fileobj: object
 
 
+@dataclass
+class FakeDelete:
+    path_in_repo: str
+
+
 # Stand-in for huggingface_hub so the tests run without it (and without network).
 _FAKE_HUB = types.ModuleType("huggingface_hub")
 _FAKE_HUB.CommitOperationAdd = FakeOp
+_FAKE_HUB.CommitOperationDelete = FakeDelete
 _FAKE_HUB.HfApi = lambda: (_ for _ in ()).throw(AssertionError("tests must inject an api"))
 
 
@@ -46,11 +52,15 @@ class FakeApi:
         if self.fail_times > 0:
             self.fail_times -= 1
             raise ConnectionError("hub down")
-        files = {}
+        files, deleted = {}, []
         for op in operations:
+            if isinstance(op, FakeDelete):
+                deleted.append(op.path_in_repo)
+                continue
             src = op.path_or_fileobj
             files[op.path_in_repo] = src if isinstance(src, bytes) else Path(src).read_bytes()
-        self.commits.append({"title": commit_message, "body": json.loads(commit_description), "files": files})
+        self.commits.append({"title": commit_message, "body": json.loads(commit_description), "files": files,
+                             "deleted": deleted})
 
 
 def _run(root: Path, api: FakeApi, out_name="out", **kw):
@@ -70,6 +80,40 @@ def _run(root: Path, api: FakeApi, out_name="out", **kw):
 
 @patch.dict(sys.modules, {"huggingface_hub": _FAKE_HUB})
 class HFPushTests(unittest.TestCase):
+    def test_failures_folder_is_pushed_incrementally_and_fixed_files_are_deleted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            f = run / "failures"
+            (f / "src" / "Definitions").mkdir(parents=True)
+            (f / "index.jsonl").write_text('{"module": "Definitions.A"}\n')
+            (f / "src" / "Definitions" / "A.lean").write_text("a")
+            (f / "src" / "Definitions" / "B.lean").write_text("b")
+            add, gone, state = hf_push.failures_changes(run, {})
+            self.assertEqual(sorted(p for p, _ in add), ["failures/index.jsonl", "failures/src/Definitions/A.lean",
+                                                         "failures/src/Definitions/B.lean"])
+            self.assertEqual(gone, [])
+            # B fixed (left the folder), the index changed, A unchanged
+            (f / "src" / "Definitions" / "B.lean").unlink()
+            (f / "index.jsonl").write_text("")
+            add, gone, state2 = hf_push.failures_changes(run, state)
+            self.assertEqual([p for p, _ in add], ["failures/index.jsonl"])
+            self.assertEqual(gone, ["failures/src/Definitions/B.lean"])
+            self.assertNotIn("failures/src/Definitions/B.lean", state2)
+            (f / "src" / "Definitions" / ".env").write_text("x")
+            with self.assertRaises(ValueError):
+                hf_push.failures_changes(run, state2)
+
+    def test_a_run_pushes_its_failures_folder(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            api = FakeApi()
+            _, out = _run(root, api)
+            pushed = {p for c in api.commits for p in c["files"]}
+            self.assertIn("failures/index.jsonl", pushed)
+            self.assertIn("failures/README.md", pushed)
+            state = json.loads((out / "hf_state.json").read_text())
+            self.assertIn("failures/index.jsonl", state["failures_files"])
+
     def test_resuming_with_hf_repo_added_uploads_the_earlier_batches(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
